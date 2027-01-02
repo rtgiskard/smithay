@@ -1,6 +1,7 @@
 use crate::{
     backend::renderer::{
         Color32F, Frame, Renderer,
+        damage::VisibilityTracker,
         element::{Element, Id, RenderElement},
         utils::{CommitCounter, DamageSet, OpaqueRegions},
     },
@@ -13,6 +14,92 @@ render_elements! {
     Holepunch=HolepunchRenderElement,
     Overlay=OverlayPlaneElement,
     Other=&'a E,
+}
+
+pub(super) struct OutputElement<'a, E> {
+    pub element: &'a E,
+    pub geometry: Rectangle<i32, Physical>,
+    pub visible_area: usize,
+    pub is_opaque: bool,
+    pub needs_framebuffer: bool,
+}
+
+impl<'a, E: Element> OutputElement<'a, E> {
+    pub fn new(
+        element: &'a E,
+        scale: Scale<f64>,
+        geometry: Rectangle<i32, Physical>,
+        clipped: Rectangle<i32, Physical>,
+        visibility: &mut VisibilityTracker,
+        opaque: &mut Vec<Rectangle<i32, Physical>>,
+    ) -> Option<Self> {
+        let start = opaque.len();
+        let state = visibility.add(element, scale, geometry.loc, clipped, opaque)?;
+        // Test opacity in output coordinates, including for partially off-screen elements.
+        let is_opaque = visibility
+            .uncovered(&[clipped], opaque[start..].iter().copied())
+            .is_empty();
+        Some(Self {
+            element,
+            geometry,
+            visible_area: state.visible_area,
+            is_opaque,
+            needs_framebuffer: state.is_effect || state.sampled,
+        })
+    }
+
+    pub fn can_replace_background(&self, output: Rectangle<i32, Physical>) -> bool {
+        !self.needs_framebuffer && self.is_opaque && self.geometry.contains_rect(output)
+    }
+}
+
+#[test]
+fn sampled_elements_stay_on_the_primary_framebuffer() {
+    use crate::backend::renderer::damage::tests::Layer;
+
+    let output = Rectangle::from_size((16, 1).into());
+    let scale = Scale::from(1.);
+    let mut tracker = VisibilityTracker::default();
+    let mut opaque = Vec::new();
+    let layers = [
+        Layer::new(4, 2, false),
+        Layer::new(2, 6, true),
+        Layer::new(4, 2, false),
+        Layer::new(4, 2, false),
+        Layer::new(10, 2, false),
+        Layer::new(0, 16, false),
+    ];
+    let [front, effect, input, blocked, outside, background] = layers.each_ref().map(|layer| {
+        let geometry = layer.geometry(scale);
+        OutputElement::new(layer, scale, geometry, geometry, &mut tracker, &mut opaque)
+    });
+    assert!(!front.unwrap().needs_framebuffer);
+    assert!(effect.unwrap().needs_framebuffer);
+    let input = input.unwrap();
+    assert!(input.needs_framebuffer);
+    assert_eq!(input.visible_area, 0);
+    assert!(blocked.is_none());
+    assert!(!outside.unwrap().needs_framebuffer);
+    let background = background.unwrap();
+    assert!(background.is_opaque && background.needs_framebuffer);
+    assert!(!background.can_replace_background(output));
+
+    let opaque_effect = Layer::opaque_effect(2, 6);
+    let geometry = opaque_effect.geometry(scale);
+    let mut tracker = VisibilityTracker::default();
+    let mut opaque = Vec::new();
+    let opaque_effect = OutputElement::new(
+        &opaque_effect,
+        scale,
+        geometry,
+        geometry,
+        &mut tracker,
+        &mut opaque,
+    )
+    .unwrap();
+    assert!(opaque_effect.is_opaque);
+    assert!(opaque_effect.needs_framebuffer);
+    assert!(!opaque_effect.can_replace_background(output));
 }
 
 pub struct HolepunchRenderElement {

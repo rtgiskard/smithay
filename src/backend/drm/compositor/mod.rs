@@ -160,7 +160,7 @@ use crate::{
         drm::{DrmError, PlaneDamageClips, plane_has_property},
         renderer::{
             Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
-            damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
+            damage::{Error as OutputDamageTrackerError, OutputDamageTracker, VisibilityTracker},
             element::{
                 Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
                 RenderElementStates, RenderingReason, UnderlyingStorage,
@@ -1081,7 +1081,7 @@ where
     element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
     previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
-    element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
+    visibility: VisibilityTracker,
 
     debug_flags: DebugFlags,
     span: tracing::Span,
@@ -1267,7 +1267,7 @@ where
                         element_states: IndexMap::new(),
                         previous_element_states: IndexMap::new(),
                         opaque_regions: Vec::new(),
-                        element_opaque_regions_workhouse: Vec::new(),
+                        visibility: VisibilityTracker::default(),
                         supports_fencing,
                         debug_flags: DebugFlags::empty(),
                         span,
@@ -1449,7 +1449,7 @@ where
             element_states: IndexMap::new(),
             previous_element_states: IndexMap::new(),
             opaque_regions: Vec::new(),
-            element_opaque_regions_workhouse: Vec::new(),
+            visibility: VisibilityTracker::default(),
             supports_fencing,
             debug_flags: DebugFlags::empty(),
             span,
@@ -1769,7 +1769,6 @@ where
             .unwrap()
             .clone();
 
-        let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
         std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
         let mut element_states = std::mem::take(&mut self.element_states);
         element_states.reserve(std::cmp::min(elements.len(), self.planes.overlay.len()));
@@ -1844,37 +1843,23 @@ where
         // if this would fail the test we are screwed anyway
         next_frame_state.set_state(self.surface.plane(), primary_plane_state.clone());
 
-        // This holds all elements that are visible on the output
-        // A element is considered visible if it intersects with the output geometry
-        // AND is not completely hidden behind opaque regions
-        let mut output_elements: Vec<(&'a E, Rectangle<i32, Physical>, usize, bool)> =
-            Vec::with_capacity(elements.len());
-
-        let mut element_opaque_regions_workhouse = std::mem::take(&mut self.element_opaque_regions_workhouse);
+        let mut output_elements = Vec::with_capacity(elements.len());
+        self.visibility.reset();
+        self.opaque_regions.clear();
         for (index, element) in elements.iter().enumerate() {
             let element_id = element.id();
-            let element_geometry = element.geometry(output_scale);
-            let element_loc = element_geometry.loc;
-
-            // First test if the element overlaps with the output
-            // if not we can skip it
-            let element_output_geometry = match element_geometry.intersection(output_geometry) {
-                Some(geo) => geo,
-                None => continue,
+            let geometry = element.geometry(output_scale);
+            let Some(clipped) = geometry.intersection(output_geometry) else {
+                continue;
             };
-
-            // Then test if the element is completely hidden behind opaque regions
-            element_opaque_regions_workhouse.clear();
-            element_opaque_regions_workhouse.push(element_output_geometry);
-            element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_opaque_regions_workhouse,
-                opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_opaque_regions_workhouse
-                .iter()
-                .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
-
-            if element_visible_area == 0 {
+            let Some(item) = OutputElement::new(
+                element,
+                output_scale,
+                geometry,
+                clipped,
+                &mut self.visibility,
+                &mut self.opaque_regions,
+            ) else {
                 // No need to draw a completely hidden element
                 trace!("skipping completely obscured element {:?}", element.id());
 
@@ -1886,26 +1871,7 @@ where
                         .insert(element_id.clone(), RenderElementState::skipped());
                 }
                 continue;
-            }
-
-            let element_opaque_regions = element.opaque_regions(output_scale);
-            element_opaque_regions_workhouse.clear();
-            element_opaque_regions_workhouse.push(element_output_geometry);
-            element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_opaque_regions_workhouse,
-                element_opaque_regions.iter().copied(),
-            );
-            let element_is_opaque = element_opaque_regions_workhouse.is_empty();
-
-            opaque_regions.extend(
-                element_opaque_regions
-                    .into_iter()
-                    .map(|mut region| {
-                        region.loc += element_loc;
-                        region
-                    })
-                    .filter_map(|geo| geo.intersection(output_geometry)),
-            );
+            };
 
             // If the element is completely opaque and spans the whole output nothing below
             // will be visible. In this case we can short-cut the whole loop and just mark all
@@ -1915,7 +1881,8 @@ where
             // output. If the last visible element is a solid color we can override the clear
             // color and remove the element completely. This will make the element directly above
             // this element the last element, enabling direct scan-out on the primary plane for it.
-            if element_is_opaque && element_output_geometry.contains_rect(output_geometry) {
+            if item.can_replace_background(output_geometry) {
+                let element_visible_area = item.visible_area;
                 let element_color = element
                     .underlying_storage(renderer)
                     .and_then(|storage| match storage {
@@ -1943,12 +1910,7 @@ where
                         })
                         .or_insert_with(|| RenderElementState::rendered(element_visible_area));
                 } else {
-                    output_elements.push((
-                        element,
-                        element_geometry,
-                        element_visible_area,
-                        element_is_opaque,
-                    ));
+                    output_elements.push(item);
                 }
 
                 for element in elements.iter().skip(index + 1) {
@@ -1964,9 +1926,8 @@ where
                 break;
             }
 
-            output_elements.push((element, element_geometry, element_visible_area, element_is_opaque));
+            output_elements.push(item);
         }
-        self.element_opaque_regions_workhouse = element_opaque_regions_workhouse;
 
         // This will hold the element that has been selected for direct scan-out on
         // the primary plane if any
@@ -1982,13 +1943,18 @@ where
         let mut cursor_plane_element: Option<&'a E> = None;
 
         let output_elements_len = output_elements.len();
-        for (index, (element, element_geometry, element_visible_area, element_is_opaque)) in
-            output_elements.iter().enumerate()
-        {
+        for (index, item) in output_elements.iter().enumerate() {
+            let element = item.element;
+            // Neither an underlay nor a hardware cursor contributes pixels to a
+            // capture of the primary framebuffer.
+            if item.needs_framebuffer {
+                primary_plane_elements.push(element);
+                continue;
+            }
             let element_id = element.id();
-            let element_geometry = *element_geometry;
+            let element_geometry = item.geometry;
             let remaining_elements = output_elements_len - index;
-            let element_is_opaque = *element_is_opaque;
+            let element_is_opaque = item.is_opaque;
 
             // Check if we found our last item, we can try to do
             // direct scan-out on the primary plane
@@ -2018,7 +1984,7 @@ where
 
             match self.try_assign_element(
                 renderer,
-                *element,
+                element,
                 index,
                 element_geometry,
                 element_is_opaque,
@@ -2042,11 +2008,11 @@ where
 
                     if let Some(state) = render_element_states.states.get_mut(element_id) {
                         state.presentation_state = RenderElementPresentationState::ZeroCopy;
-                        state.visible_area += element_visible_area;
+                        state.visible_area += item.visible_area;
                     } else {
                         render_element_states.states.insert(
                             element_id.clone(),
-                            RenderElementState::zero_copy(*element_visible_area),
+                            RenderElementState::zero_copy(item.visible_area),
                         );
                     }
                 }
@@ -2071,8 +2037,6 @@ where
         }
         self.element_states = element_states;
         self.previous_element_states.clear();
-        opaque_regions.clear();
-        self.opaque_regions = opaque_regions;
 
         let previous_state = self
             .pending_frame
@@ -2846,9 +2810,6 @@ where
             );
             return Err(None);
         };
-        if element.is_framebuffer_effect() {
-            return Err(None);
-        }
 
         let mut rendering_reason: Option<RenderingReason> = None;
 
