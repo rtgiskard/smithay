@@ -189,6 +189,8 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
   runs when the active grab ends, including replacement by another grab.
 - Input methods can keep multiple popup surfaces across editor changes.
 - Layer surfaces return to their creation layer on unmap, even after `set_layer`.
+- `seat.text_input().set_suspended(&mut state, true)` suspends editor access and bypasses the IME
+  keyboard grab for that seat. Resume after restoring focus to let the client enable a fresh editor.
 - `TouchHandle::last_down` gives the serial of the last `wl_touch.down` sent to
   a client, similar to `PointerHandle::last_enter`, so that compositors can
   accept xdg-activation tokens created after a tap. anvil now does.

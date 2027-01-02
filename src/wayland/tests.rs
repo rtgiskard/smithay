@@ -384,7 +384,7 @@ fn editor_transactions_survive_provider_changes_but_not_focus_loss() {
 }
 
 #[test]
-fn disable_discards_edits_and_restores_each_live_popup() {
+fn suspension_discards_edits_and_restores_each_live_popup() {
     let mut s = Session::new();
     let qh = s.queue.handle();
     let im = s.method();
@@ -407,9 +407,14 @@ fn disable_discards_edits_and_restores_each_live_popup() {
     s.dispatch();
     assert_eq!(s.server.moves, 2);
     assert!(s.server.popups.iter().all(|p| p.location() == (5, 6).into()));
-    ti.disable();
+    let handle = s.seat.text_input().clone();
+    handle.set_suspended(&mut s.server, true);
+    assert!(s.server.popups.is_empty());
+    ti.enable();
     ti.commit();
     first.destroy();
+    s.dispatch();
+    handle.set_suspended(&mut s.server, false);
     s.dispatch();
     assert!(s.server.popups.is_empty());
     ti.enable();
@@ -630,7 +635,7 @@ fn grab_end_balances_only_keys_previously_delivered_to_the_focus() {
 }
 
 #[test]
-fn grab_replacement_and_release_follow_keyboard_ownership() {
+fn grab_replacement_suspension_and_release_follow_keyboard_ownership() {
     let mut s = Session::new();
     let qh = s.queue.handle();
     let _client_keyboard = s.bind::<WlSeat>().get_keyboard(&qh, ());
@@ -648,6 +653,23 @@ fn grab_replacement_and_release_follow_keyboard_ownership() {
         s.peer.grab.last(),
         Some(grab::Event::RepeatInfo { rate: 30, delay: 250 })
     ));
+    let handle = s.seat.text_input().clone();
+    handle.set_suspended(&mut s.server, true);
+    s.peer.grab.clear();
+    s.key(50, KeyState::Pressed);
+    s.dispatch();
+    assert!(s.peer.grab.is_empty());
+    assert!(
+        s.peer
+            .keyboard
+            .iter()
+            .any(|e| matches!(e, wl_keyboard::Event::Key { key: 42, .. }))
+    );
+    handle.set_suspended(&mut s.server, false);
+    s.dispatch();
+    assert!(
+        matches!(s.peer.grab.last(), Some(grab::Event::Modifiers {mods_depressed, ..}) if *mods_depressed != 0)
+    );
     keyboard.unset_grab(&mut s.server);
     assert!(!s.seat.input_method().keyboard_grabbed());
     assert_eq!(s.server.grab_ends, 2);

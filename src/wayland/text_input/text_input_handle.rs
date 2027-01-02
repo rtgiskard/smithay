@@ -43,6 +43,7 @@ struct TextInput<D> {
     entered: Option<WlSurface>,
     editor: Option<Editor<D>>,
     compositor_input_method: bool,
+    suspended: bool,
 }
 
 impl<D> TextInput<D> {
@@ -92,6 +93,7 @@ impl<D: SeatHandler> TextInputHandle<D> {
                 entered: None,
                 editor: None,
                 compositor_input_method: false,
+                suspended: false,
             })),
             method,
         }
@@ -107,7 +109,7 @@ impl<D: SeatHandler> TextInputHandle<D> {
         inner.instances.push((instance, Instance::default()));
     }
 
-    /// Return the keyboard focus.
+    /// Return the keyboard focus, even while text input is suspended.
     pub fn focus(&self) -> Option<WlSurface> {
         self.inner.lock().unwrap().focus.clone()
     }
@@ -131,6 +133,25 @@ impl<D: SeatHandler> TextInputHandle<D> {
         self.inner.lock().unwrap().compositor_input_method
     }
 
+    /// Suspend text input and bypass the input method's keyboard grab on this seat.
+    /// Suspend before focusing a protected surface. Resume only after restoring a safe
+    /// focus: the grab receives fresh keyboard state and the client must enable again.
+    pub fn set_suspended(&self, state: &mut D, suspended: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.suspended == suspended {
+            return;
+        }
+        inner.suspended = suspended;
+        drop(inner);
+        self.method.set_suspended::<D>(suspended);
+        self.update_focus(state);
+    }
+
+    /// Whether text input is currently suspended for this seat.
+    pub fn is_suspended(&self) -> bool {
+        self.inner.lock().unwrap().suspended
+    }
+
     pub(crate) fn method_changed(&self, state: &mut D) {
         self.update_focus(state);
         // The compositor may have provided uninterrupted service while the IME was absent.
@@ -152,7 +173,7 @@ impl<D: SeatHandler> TextInputHandle<D> {
         let next = inner
             .focus
             .as_ref()
-            .filter(|s| (has_method || inner.compositor_input_method) && s.is_alive())
+            .filter(|s| !inner.suspended && (has_method || inner.compositor_input_method) && s.is_alive())
             .cloned();
         if inner.entered == next {
             return;

@@ -161,6 +161,10 @@ impl InputMethodHandle {
         self.keyboard_grab.inner.lock().unwrap().grab.as_ref()?.client()
     }
 
+    pub(crate) fn set_suspended<D: SeatHandler>(&self, suspended: bool) {
+        self.keyboard_grab.set_suspended::<D>(suspended);
+    }
+
     /// Publish an editor commit. Only an enable (or a newly bound method) starts a new serial range.
     pub(crate) fn update_editor<D: SeatHandler>(
         &self,
@@ -392,7 +396,12 @@ where
                     instance.repeat_info(0, 0);
                     return;
                 };
-                grab.install(state, &keyboard_handle, instance);
+                grab.install(
+                    state,
+                    &keyboard_handle,
+                    instance,
+                    self.text_input_handle.is_suspended(),
+                );
             }
             request => {
                 let mut inner = self.handle.inner.lock().unwrap();

@@ -27,6 +27,7 @@ use crate::{
 pub(crate) struct InputMethodKeyboard {
     pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
     pub keymap_id: Option<KeymapFileId>,
+    suspended: bool,
 }
 
 /// Handle to an input method instance
@@ -65,14 +66,20 @@ impl InputMethodKeyboardGrab {
         state: &mut D,
         keyboard: &KeyboardHandle<D>,
         object: ZwpInputMethodKeyboardGrabV2,
+        suspended: bool,
     ) {
         self.release::<D>(state, None);
         let guard = keyboard.arc.internal.lock().unwrap();
         object.repeat_info(guard.repeat_rate, guard.repeat_delay);
-        let mods = guard.mods_state.serialized;
+        let mods = if suspended {
+            Default::default()
+        } else {
+            guard.mods_state.serialized
+        };
         drop(guard);
         let mut inner = self.inner.lock().unwrap();
         inner.grab = Some(object);
+        inner.suspended = suspended;
         if inner.send_keymap(&keyboard.arc.keymap.lock().unwrap()) {
             inner.modifiers(SERIAL_COUNTER.next_serial(), mods);
         }
@@ -95,6 +102,17 @@ impl InputMethodKeyboardGrab {
             .clone()
     }
 
+    pub(super) fn set_suspended<D: SeatHandler>(&self, suspended: bool) {
+        let Some(keyboard) = self.owner::<D>(None) else {
+            return;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        inner.suspended = suspended;
+        if !suspended && inner.send_keymap(&keyboard.arc.keymap.lock().unwrap()) {
+            inner.modifiers(SERIAL_COUNTER.next_serial(), keyboard.modifier_state().serialized);
+        }
+    }
+
     pub(super) fn release<D: SeatHandler + InputMethodHandler>(
         &self,
         state: &mut D,
@@ -110,7 +128,7 @@ impl InputMethodKeyboardGrab {
 impl<D: SeatHandler + InputMethodHandler> KeyboardGrab<D> for InputMethodKeyboardGrab {
     fn input(
         &mut self,
-        _data: &mut D,
+        data: &mut D,
         handle: &mut KeyboardInnerHandle<'_, D>,
         keycode: Keycode,
         key_state: KeyState,
@@ -119,6 +137,11 @@ impl<D: SeatHandler + InputMethodHandler> KeyboardGrab<D> for InputMethodKeyboar
         time: InputTime,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        if inner.suspended {
+            drop(inner);
+            handle.input(data, keycode, key_state, modifiers, serial, time);
+            return;
+        }
         // A virtual keyboard can change the map. Compare content IDs to avoid looping
         // when an IME returns a key using the same map.
         let changed = handle.with_keymap_file(|file| {
@@ -144,13 +167,16 @@ impl<D: SeatHandler + InputMethodHandler> KeyboardGrab<D> for InputMethodKeyboar
 
     fn input_repeat(
         &mut self,
-        _data: &mut D,
-        _handle: &mut KeyboardInnerHandle<'_, D>,
-        _keycode: Keycode,
-        _serial: Serial,
-        _time: InputTime,
+        data: &mut D,
+        handle: &mut KeyboardInnerHandle<'_, D>,
+        keycode: Keycode,
+        serial: Serial,
+        time: InputTime,
     ) {
         // Only wl_keyboard has compositor-side repeats, not input-method-v2.
+        if self.inner.lock().unwrap().suspended {
+            handle.input_repeat(data, keycode, serial, time);
+        }
     }
 
     fn update_repeat_info(&mut self, rate: i32, delay: i32) {
@@ -161,7 +187,9 @@ impl<D: SeatHandler + InputMethodHandler> KeyboardGrab<D> for InputMethodKeyboar
 
     fn sync(&mut self, _data: &mut D, handle: &mut KeyboardInnerHandle<'_, D>) {
         let mut inner = self.inner.lock().unwrap();
-        if handle.with_keymap_file(|file| inner.keymap_id == Some(file.id()) || inner.send_keymap(file)) {
+        if !inner.suspended
+            && handle.with_keymap_file(|file| inner.keymap_id == Some(file.id()) || inner.send_keymap(file))
+        {
             inner.modifiers(SERIAL_COUNTER.next_serial(), handle.modifier_state().serialized);
         }
     }
