@@ -14,7 +14,7 @@
 //! - Current and last known geometry for moved elements (includes z-index changes)
 //! - Last known geometry for elements no longer present
 //!
-//! Elements fully occluded by opaque regions as defined by elements higher in the stack are skipped.
+//! Fully occluded elements are skipped unless a framebuffer effect needs their pixels.
 //! The actual action taken by the damage tracker can be inspected from the returned [`RenderElementStates`].
 //!
 //! You can initialize it with a static output by using [`OutputDamageTracker::new`] or
@@ -106,7 +106,9 @@ use tracing::{info_span, instrument, trace, warn};
 use crate::{
     backend::renderer::{Frame, element::RenderElementPresentationState},
     output::{Output, OutputModeSource, OutputNoMode},
-    utils::{Buffer as BufferCoords, Physical, Rectangle, Scale, Size, Transform, user_data::UserDataMap},
+    utils::{
+        Buffer as BufferCoords, Physical, Point, Rectangle, Scale, Size, Transform, user_data::UserDataMap,
+    },
 };
 
 use super::{
@@ -119,10 +121,94 @@ use super::{
 use super::{Renderer, Texture};
 
 mod shaper;
+#[cfg(test)]
+pub(crate) mod tests;
 
 use shaper::DamageShaper;
 
 const MAX_AGE: usize = 4;
+
+// Both the DRM plane picker and the damage tracker walk the scene front to back.
+// Keep physical visibility separate from the pixels still needed by effects:
+// an opaque region above an effect hides its output, but not its input.
+#[derive(Debug, Default)]
+pub(crate) struct VisibilityTracker {
+    scratch: Vec<Rectangle<i32, Physical>>,
+    samples: Vec<Rectangle<i32, Physical>>,
+}
+
+impl VisibilityTracker {
+    pub(crate) fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    pub(crate) fn uncovered(
+        &mut self,
+        areas: &[Rectangle<i32, Physical>],
+        opaque: impl IntoIterator<Item = Rectangle<i32, Physical>>,
+    ) -> &[Rectangle<i32, Physical>] {
+        self.scratch.clear();
+        self.scratch.extend_from_slice(areas);
+        self.scratch = Rectangle::subtract_rects_many_in_place(std::mem::take(&mut self.scratch), opaque);
+        &self.scratch
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        element: &impl Element,
+        scale: Scale<f64>,
+        location: Point<i32, Physical>,
+        clipped: Rectangle<i32, Physical>,
+        opaque: &mut Vec<Rectangle<i32, Physical>>,
+    ) -> Option<ElementVisibility> {
+        let visible_area = self
+            .uncovered(&[clipped], opaque.iter().copied())
+            .iter()
+            .map(|r| r.size.w as usize * r.size.h as usize)
+            .sum();
+        let sampled = self.samples.iter().any(|r| r.overlaps(clipped));
+        if visible_area == 0 && !sampled {
+            return None;
+        }
+
+        let visibility = ElementVisibility {
+            visible_area,
+            sampled,
+            is_effect: element.is_framebuffer_effect(),
+        };
+        let start = opaque.len();
+        opaque.extend(element.opaque_regions(scale).into_iter().filter_map(|mut r| {
+            r.loc += location;
+            r.intersection(clipped)
+        }));
+        // An effect needs its own backdrop even when its output is opaque.
+        if visibility.is_effect {
+            if !self.samples.iter().any(|r| r.contains_rect(clipped)) {
+                self.samples.push(clipped);
+            }
+        } else if visibility.sampled && opaque.len() != start {
+            self.samples = Rectangle::subtract_rects_many_in_place(
+                std::mem::take(&mut self.samples),
+                opaque[start..].iter().copied(),
+            );
+        }
+        Some(visibility)
+    }
+}
+
+pub(crate) struct ElementVisibility {
+    pub(crate) visible_area: usize,
+    pub(crate) sampled: bool,
+    pub(crate) is_effect: bool,
+}
+
+#[derive(Debug)]
+struct FramebufferEffect {
+    z_index: usize,
+    damage_index: usize,
+    geometry: Rectangle<i32, Physical>,
+    needs_capture: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ElementInstanceState {
@@ -198,9 +284,9 @@ pub struct OutputDamageTracker {
     element_damage: Vec<Rectangle<i32, Physical>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     opaque_regions_index: Vec<Range<usize>>,
-    element_damage_index: Vec<usize>,
+    effects: Vec<FramebufferEffect>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
-    element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    visibility: VisibilityTracker,
     span: tracing::Span,
 }
 
@@ -264,9 +350,9 @@ impl OutputDamageTracker {
             element_damage: Default::default(),
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
-            element_damage_index: Default::default(),
+            effects: Default::default(),
             element_opaque_regions: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            visibility: Default::default(),
             span: info_span!("renderer_damage"),
         }
     }
@@ -284,9 +370,9 @@ impl OutputDamageTracker {
             element_damage: Default::default(),
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
-            element_damage_index: Default::default(),
+            effects: Default::default(),
             element_opaque_regions: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            visibility: Default::default(),
             last_state: Default::default(),
             span: info_span!("renderer_damage", output = output.name()),
         }
@@ -307,8 +393,8 @@ impl OutputDamageTracker {
             element_opaque_regions: Default::default(),
             opaque_regions: Default::default(),
             opaque_regions_index: Default::default(),
-            element_damage_index: Default::default(),
-            element_visible_area_workhouse: Default::default(),
+            effects: Default::default(),
+            visibility: Default::default(),
             last_state: Default::default(),
         }
     }
@@ -408,7 +494,7 @@ impl OutputDamageTracker {
 
         // This will hold all the damage we need for this rendering step
         let mut render_elements: Vec<&E> = Vec::with_capacity(elements.len());
-        let _ = self.damage_output_internal(
+        let states = self.damage_output_internal(
             age,
             elements,
             output_scale,
@@ -489,7 +575,8 @@ impl OutputDamageTracker {
         self.damage.clear();
         self.opaque_regions.clear();
         self.opaque_regions_index.clear();
-        self.element_damage_index.clear();
+        self.effects.clear();
+        self.visibility.reset();
 
         let mut element_render_states = RenderElementStates {
             states: HashMap::with_capacity(elements.len()),
@@ -498,32 +585,22 @@ impl OutputDamageTracker {
         // we have to take the element damage to be able to move it around
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
-        let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
-        let mut render_element_z_index = 0;
         for element in elements.iter() {
             let element_id = element.id();
-            let element_loc = element.geometry(output_scale).loc;
-
-            // First test if the element overlaps with the output
-            // if not we can skip it
-            let element_output_geometry = match element.geometry(output_scale).intersection(output_geo) {
-                Some(geo) => geo,
-                None => continue,
+            let element_geometry = element.geometry(output_scale);
+            let element_loc = element_geometry.loc;
+            let Some(element_output_geometry) = element_geometry.intersection(output_geo) else {
+                continue;
             };
 
-            // Then test if the element is completely hidden behind opaque regions
-            element_visible_area_workhouse.clear();
-            element_visible_area_workhouse.push(element_output_geometry);
-            element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_visible_area_workhouse,
-                self.opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_visible_area_workhouse
-                .iter()
-                .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
-
-            // No need to draw a completely hidden element
-            if element_visible_area == 0 {
+            let opaque_start = self.opaque_regions.len();
+            let Some(visibility) = self.visibility.add(
+                element,
+                output_scale,
+                element_loc,
+                element_output_geometry,
+                &mut self.opaque_regions,
+            ) else {
                 // We allow multiple instance of a single element, so do not
                 // override the state if we already have one
                 if !element_render_states.states.contains_key(element_id) {
@@ -532,16 +609,23 @@ impl OutputDamageTracker {
                         .insert(element_id.clone(), RenderElementState::skipped());
                 }
                 continue;
-            }
+            };
 
             let element_src = element.src();
-            let element_geometry = element.geometry(output_scale);
             let element_transform = element.transform();
             let element_alpha = element.alpha();
-            let element_last_state = self.last_state.elements.get(element.id());
-            let element_is_framebuffer_effect = element.is_framebuffer_effect();
-
-            self.element_damage_index.push(self.damage.len());
+            let element_last_state = self.last_state.elements.get(element_id);
+            let element_visible_area = visibility.visible_area;
+            let element_is_framebuffer_effect = visibility.is_effect;
+            let render_element_z_index = render_elements.len();
+            if element_is_framebuffer_effect {
+                self.effects.push(FramebufferEffect {
+                    z_index: render_element_z_index,
+                    damage_index: self.damage.len(),
+                    geometry: element_output_geometry,
+                    needs_capture: false,
+                });
+            }
             if element_last_state
                 .map(|s| {
                     !s.instance_matches(
@@ -555,9 +639,7 @@ impl OutputDamageTracker {
                 })
                 .unwrap_or(true)
             {
-                if let Some(intersection) = element_geometry.intersection(output_geo) {
-                    self.damage.push(intersection);
-                }
+                self.damage.push(element_output_geometry);
                 if let Some(state) = element_last_state {
                     self.damage.extend(
                         state
@@ -568,10 +650,7 @@ impl OutputDamageTracker {
                 }
             } else {
                 let element_output_damage = element
-                    .damage_since(
-                        output_scale,
-                        self.last_state.elements.get(element_id).map(|s| s.last_commit),
-                    )
+                    .damage_since(output_scale, element_last_state.map(|s| s.last_commit))
                     .into_iter()
                     .map(|mut d| {
                         d.loc += element_loc;
@@ -581,21 +660,8 @@ impl OutputDamageTracker {
                 self.damage.extend(element_output_damage);
             }
 
-            let element_opaque_regions_start_index = self.opaque_regions.len();
-            let element_opaque_regions = element
-                .opaque_regions(output_scale)
-                .into_iter()
-                .map(|mut region| {
-                    region.loc += element_loc;
-                    region
-                })
-                .filter_map(|geo| geo.intersection(output_geo));
-            self.opaque_regions.extend(element_opaque_regions);
-            let element_opaque_regions_end_index = self.opaque_regions.len();
             self.opaque_regions_index
-                .push(element_opaque_regions_start_index..element_opaque_regions_end_index);
-
-            render_element_z_index += 1;
+                .push(opaque_start..self.opaque_regions.len());
             render_elements.push(element);
 
             if let Some(state) = element_render_states.states.get_mut(element_id) {
@@ -620,10 +686,6 @@ impl OutputDamageTracker {
                 );
             }
         }
-        std::mem::swap(
-            &mut self.element_visible_area_workhouse,
-            &mut element_visible_area_workhouse,
-        );
 
         let mut force_effect_redraw = false;
 
@@ -687,25 +749,13 @@ impl OutputDamageTracker {
         }
 
         // for backdrop elements check if anything below them changed and add full-damage, if it did.
-        for (z_index, element) in render_elements
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, e)| e.is_framebuffer_effect())
-        {
+        for effect in self.effects.iter_mut().rev() {
+            let element = render_elements[effect.z_index];
             let damage_index = if force_effect_redraw {
                 0
             } else {
-                self.element_damage_index[z_index]
+                effect.damage_index
             };
-            let opaque_regions_index = if force_effect_redraw {
-                self.opaque_regions.len()
-            } else {
-                self.opaque_regions_index[z_index].start
-            };
-            let element_geometry = element.geometry(output_scale);
-            // SAFETY: render_elements only contains elements overlapping with the output geometry
-            let intersection = element_geometry.intersection(output_geo).unwrap();
             let element_state = element_render_states.states.get_mut(element.id()).unwrap();
             let with_element_state = with_states
                 .as_ref()
@@ -717,20 +767,11 @@ impl OutputDamageTracker {
                     .damage
                     .iter()
                     .skip(damage_index)
-                    .any(|d| d.overlaps(intersection))
+                    .any(|d| d.overlaps(effect.geometry))
             {
+                effect.needs_capture = true;
                 element_state.needs_capture = true;
-                self.damage.push(intersection);
-                // also drop all opaque regions on top, so they don't block re-drawing below the blur element
-                for region in self.opaque_regions.iter_mut().take(opaque_regions_index) {
-                    // we want to leave `self.opaque_regions_index` intact,
-                    // fixing it up would be very involved, so lets do the next best thing
-                    // and keep at least part of the opaque region, if possible.
-                    *region = Rectangle::subtract_rect(*region, intersection)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default();
-                }
+                self.damage.push(effect.geometry);
             }
         }
 
@@ -862,6 +903,28 @@ impl OutputDamageTracker {
         // render transform for the output itself.
         let output_transform = output_transform.invert();
 
+        // Only remove occluders in front of a pending capture. Rebuild the draw-time
+        // ranges from the unmodified scene so neither other effects nor future damage
+        // calculations lose opaque coverage outside the sampled pixels.
+        if let Some(last) = self.effects.iter().rfind(|effect| effect.needs_capture)
+            && self.opaque_regions_index[last.z_index].end != 0
+        {
+            self.opaque_regions.clear();
+            for (z_index, range) in self.opaque_regions_index.iter_mut().enumerate() {
+                let regions = &self.last_state.opaque_regions[range.clone()];
+                let start = self.opaque_regions.len();
+                if z_index <= last.z_index && !regions.is_empty() {
+                    let captures = self.effects.iter().rev().take_while(|e| e.z_index >= z_index);
+                    self.opaque_regions.extend_from_slice(
+                        self.visibility
+                            .uncovered(regions, captures.filter(|e| e.needs_capture).map(|e| e.geometry)),
+                    );
+                } else {
+                    self.opaque_regions.extend_from_slice(regions);
+                }
+                *range = start..self.opaque_regions.len();
+            }
+        }
         trace!(
             "rendering with damage {:?} and opaque regions {:?}",
             self.damage, self.opaque_regions
