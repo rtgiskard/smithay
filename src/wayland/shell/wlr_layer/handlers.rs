@@ -96,9 +96,9 @@ where
                 );
 
                 let initial = compositor::with_states(&wl_surface, |states| {
-                    let inserted = states
-                        .data_map
-                        .insert_if_missing_threadsafe(|| Mutex::new(LayerSurfaceAttributes::new(id.clone())));
+                    let inserted = states.data_map.insert_if_missing_threadsafe(|| {
+                        Mutex::new(LayerSurfaceAttributes::new(id.clone(), layer))
+                    });
 
                     if !inserted {
                         let mut attributes = states
@@ -108,6 +108,7 @@ where
                             .lock()
                             .unwrap();
                         attributes.surface = id.clone();
+                        attributes.initial_layer = layer;
                     }
 
                     states

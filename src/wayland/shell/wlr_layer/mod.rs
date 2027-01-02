@@ -90,6 +90,7 @@ pub type LayerSurfaceData = Mutex<LayerSurfaceAttributes>;
 #[derive(Debug)]
 pub struct LayerSurfaceAttributes {
     surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+    initial_layer: Layer,
     /// Holds the state if the surface has sent the initial
     /// configure event to the client. It is expected that
     /// during the first commit a initial
@@ -110,9 +111,10 @@ pub struct LayerSurfaceAttributes {
 }
 
 impl LayerSurfaceAttributes {
-    fn new(surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1) -> Self {
+    fn new(surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, initial_layer: Layer) -> Self {
         Self {
             surface,
+            initial_layer,
             initial_configure_sent: false,
             pending_configures: Vec::new(),
             server_pending: None,
@@ -555,15 +557,14 @@ impl LayerSurface {
                     role.pending_configures.len()
                 );
 
-                // All attributes are discarded when an xdg_surface is unmapped. Though, we keep
-                // the list of pending configures because there's no way for a surface to tell
-                // an in-flight configure apart from our next initial configure after unmapping.
+                // Restore the state after get_layer_surface, not the last set_layer.
+                // Keep in-flight configures: the client cannot distinguish them from
+                // the next initial configure after unmapping.
                 let pending_configures = std::mem::take(&mut role.pending_configures);
                 role.reset();
                 role.pending_configures = pending_configures;
-                let layer = pending.layer;
-                *guard_layer.pending() = LayerSurfaceCachedState {
-                    layer,
+                *pending = LayerSurfaceCachedState {
+                    layer: role.initial_layer,
                     ..Default::default()
                 };
             }
