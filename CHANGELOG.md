@@ -179,6 +179,8 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
 
 ### Additions
 
+- Framebuffer effects retain the layers they sample even behind opaque foregrounds. Foreground-only
+  damage can reuse an existing capture; sampled layers stay on the DRM primary framebuffer.
 - Layer surfaces return to their creation layer on unmap, even after `set_layer`.
 - `TouchHandle::last_down` gives the serial of the last `wl_touch.down` sent to
   a client, similar to `PointerHandle::last_enter`, so that compositors can

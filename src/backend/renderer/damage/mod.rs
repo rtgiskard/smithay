@@ -171,22 +171,28 @@ impl VisibilityTracker {
             return None;
         }
 
+        let is_effect = element.is_framebuffer_effect();
         let visibility = ElementVisibility {
             visible_area,
+            visible_bounds: match self.scratch.as_slice() {
+                [visible] => *visible,
+                _ => clipped,
+            },
             sampled,
-            is_effect: element.is_framebuffer_effect(),
+            is_effect,
         };
         let start = opaque.len();
         opaque.extend(element.opaque_regions(scale).into_iter().filter_map(|mut r| {
             r.loc += location;
             r.intersection(clipped)
         }));
-        // An effect needs its own backdrop even when its output is opaque.
-        if visibility.is_effect {
+        // An effect samples its entire geometry, including any opaque output it
+        // contributes to an upper effect. Only ordinary layers stop that demand.
+        if is_effect {
             if !self.samples.iter().any(|r| r.contains_rect(clipped)) {
                 self.samples.push(clipped);
             }
-        } else if visibility.sampled && opaque.len() != start {
+        } else if sampled && opaque.len() != start {
             self.samples = Rectangle::subtract_rects_many_in_place(
                 std::mem::take(&mut self.samples),
                 opaque[start..].iter().copied(),
@@ -198,6 +204,7 @@ impl VisibilityTracker {
 
 pub(crate) struct ElementVisibility {
     pub(crate) visible_area: usize,
+    visible_bounds: Rectangle<i32, Physical>,
     pub(crate) sampled: bool,
     pub(crate) is_effect: bool,
 }
@@ -205,6 +212,7 @@ pub(crate) struct ElementVisibility {
 #[derive(Debug)]
 struct FramebufferEffect {
     z_index: usize,
+    last_z_index: Option<usize>,
     damage_index: usize,
     geometry: Rectangle<i32, Physical>,
     needs_capture: bool,
@@ -228,14 +236,12 @@ impl ElementInstanceState {
         geometry: Rectangle<i32, Physical>,
         transform: Transform,
         alpha: f32,
-        z_index: usize,
         is_framebuffer_effect: bool,
     ) -> bool {
         self.last_src == src
             && self.last_geometry == geometry
             && self.last_transform == transform
             && self.last_alpha == alpha
-            && self.last_z_index == z_index
             && self.last_is_framebuffer_effect == is_framebuffer_effect
     }
 }
@@ -244,22 +250,15 @@ impl ElementInstanceState {
 struct ElementState {
     last_commit: CommitCounter,
     last_instances: SmallVec<[ElementInstanceState; 1]>,
+    matched: usize,
 }
 
 impl ElementState {
-    #[inline]
-    fn instance_matches(
-        &self,
-        src: Rectangle<f64, BufferCoords>,
-        geometry: Rectangle<i32, Physical>,
-        transform: Transform,
-        alpha: f32,
-        z_index: usize,
-        is_framebuffer_effect: bool,
-    ) -> bool {
-        self.last_instances
-            .iter()
-            .any(|instance| instance.matches(src, geometry, transform, alpha, z_index, is_framebuffer_effect))
+    // Match repeated IDs in stacking order, leaving any unused instances for removal.
+    fn next_instance(&mut self) -> Option<&ElementInstanceState> {
+        let instance = self.last_instances.get(self.matched)?;
+        self.matched += 1;
+        Some(instance)
     }
 }
 
@@ -270,6 +269,7 @@ struct RendererState {
     elements: IndexMap<Id, ElementState>,
     effects_cache: HashMap<Id, UserDataMap>,
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
+    pending_damage: bool,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     clear_color: Option<Color32F>,
 }
@@ -552,6 +552,7 @@ impl OutputDamageTracker {
         if self.damage.is_empty() {
             Ok((None, states))
         } else {
+            self.last_state.pending_damage = true;
             Ok((Some(&self.damage), states))
         }
     }
@@ -582,8 +583,10 @@ impl OutputDamageTracker {
             states: HashMap::with_capacity(elements.len()),
         };
 
-        // we have to take the element damage to be able to move it around
-        let mut element_damage = std::mem::take(&mut self.element_damage);
+        // Reuse the draw scratch for damage that cannot affect any capture.
+        let mut output_only = std::mem::take(&mut self.element_damage);
+        output_only.clear();
+        let mut next_z = 0;
 
         for element in elements.iter() {
             let element_id = element.id();
@@ -614,50 +617,68 @@ impl OutputDamageTracker {
             let element_src = element.src();
             let element_transform = element.transform();
             let element_alpha = element.alpha();
-            let element_last_state = self.last_state.elements.get(element_id);
+            let last = self.last_state.elements.get_mut(element_id);
+            let last_commit = last.as_ref().map(|state| state.last_commit);
+            let shared_cache = last.as_ref().is_some_and(|state| state.last_instances.len() > 1);
+            let previous = last.and_then(ElementState::next_instance);
             let element_visible_area = visibility.visible_area;
             let element_is_framebuffer_effect = visibility.is_effect;
             let render_element_z_index = render_elements.len();
             if element_is_framebuffer_effect {
                 self.effects.push(FramebufferEffect {
                     z_index: render_element_z_index,
+                    last_z_index: previous.map(|i| i.last_z_index),
                     damage_index: self.damage.len(),
                     geometry: element_output_geometry,
-                    needs_capture: false,
+                    // The cache may hold a different instance from the previous frame.
+                    needs_capture: shared_cache,
                 });
             }
-            if element_last_state
-                .map(|s| {
-                    !s.instance_matches(
+            // Insertions and removals shift absolute indices without changing the backdrop.
+            // For each inversion, damage the element now behind the one it crossed. This
+            // includes an effect whose input moved in front of it, even if that input moved
+            // outside its bounds. Track order even for elements whose geometry changed.
+            let unchanged = previous.is_some_and(|instance| {
+                let in_order = instance.last_z_index >= next_z;
+                next_z = next_z.max(instance.last_z_index + 1);
+                in_order
+                    && instance.matches(
                         element_src,
                         element_geometry,
                         element_transform,
                         element_alpha,
-                        render_element_z_index,
                         element_is_framebuffer_effect,
                     )
-                })
-                .unwrap_or(true)
-            {
+            });
+            if !unchanged {
                 self.damage.push(element_output_geometry);
-                if let Some(state) = element_last_state {
-                    self.damage.extend(
-                        state
-                            .last_instances
-                            .iter()
-                            .filter_map(|i| i.last_geometry.intersection(output_geo)),
-                    );
+                if let Some(old) = previous.and_then(|i| i.last_geometry.intersection(output_geo)) {
+                    self.damage.push(old);
                 }
             } else {
+                // Content changes on a surface visible only outside all samples cannot
+                // invalidate a capture. Clip to a single uncovered rectangle when possible;
+                // don't multiply damage rectangles for fragmented visibility.
+                let screen_only =
+                    !visibility.sampled && !element_is_framebuffer_effect && !self.effects.is_empty();
+                let clip = if screen_only {
+                    visibility.visible_bounds
+                } else {
+                    output_geo
+                };
                 let element_output_damage = element
-                    .damage_since(output_scale, element_last_state.map(|s| s.last_commit))
+                    .damage_since(output_scale, last_commit)
                     .into_iter()
                     .map(|mut d| {
                         d.loc += element_loc;
                         d
                     })
-                    .filter_map(|geo| geo.intersection(output_geo));
-                self.damage.extend(element_output_damage);
+                    .filter_map(|geo| geo.intersection(clip));
+                if screen_only {
+                    output_only.extend(element_output_damage);
+                } else {
+                    self.damage.extend(element_output_damage);
+                }
             }
 
             self.opaque_regions_index
@@ -687,48 +708,26 @@ impl OutputDamageTracker {
             }
         }
 
+        // A removed instance has no current stack position. Only effects that were in
+        // front of it could have sampled it. Its exposed pixels still need repainting.
+        for state in self.last_state.elements.values_mut() {
+            let matched = std::mem::take(&mut state.matched);
+            for old in &state.last_instances[matched..] {
+                let Some(area) = old.last_geometry.intersection(output_geo) else {
+                    continue;
+                };
+                output_only.push(area);
+                for effect in &mut self.effects {
+                    if effect.last_z_index.is_some_and(|z| z < old.last_z_index)
+                        && area.overlaps(effect.geometry)
+                    {
+                        effect.needs_capture = true;
+                    }
+                }
+            }
+        }
+
         let mut force_effect_redraw = false;
-
-        // add the damage for elements gone that are not covered an opaque region
-        let mut elements_gone = self
-            .last_state
-            .elements
-            .iter()
-            .filter(|(id, _)| {
-                element_render_states
-                    .states
-                    .get(id)
-                    .map(|state| state.presentation_state == RenderElementPresentationState::Skipped)
-                    .unwrap_or(true)
-            })
-            .peekable();
-
-        if elements_gone.peek().is_some() {
-            force_effect_redraw = true;
-        }
-
-        for (_, state) in elements_gone {
-            self.damage.extend(
-                state
-                    .last_instances
-                    .iter()
-                    .filter_map(|i| i.last_geometry.intersection(output_geo)),
-            );
-        }
-
-        // damage regions no longer covered by opaque regions
-        element_damage.clear();
-        element_damage.extend_from_slice(&self.last_state.opaque_regions);
-        element_damage =
-            Rectangle::subtract_rects_many_in_place(element_damage, self.opaque_regions.iter().copied());
-        if element_damage.iter().any(|rect| !rect.is_empty()) {
-            force_effect_redraw = true;
-        }
-        self.damage.extend_from_slice(&element_damage);
-
-        // we no longer need the element damage, return it so that we can
-        // re-use its allocation next time
-        std::mem::swap(&mut self.element_damage, &mut element_damage);
 
         if self.last_state.size != Some(output_geo.size)
             || self.last_state.transform != Some(output_transform)
@@ -761,7 +760,8 @@ impl OutputDamageTracker {
                 .as_ref()
                 .and_then(|states| states.states.get(element.id()));
 
-            if element_state.needs_capture
+            if effect.needs_capture
+                || element_state.needs_capture
                 || with_element_state.is_some_and(|state| state.needs_capture)
                 || self
                     .damage
@@ -775,9 +775,27 @@ impl OutputDamageTracker {
             }
         }
 
-        // That is all completely new damage, which we need to store for subsequent renders
-        let mut new_damage = self.damage.clone();
-        new_damage.shrink_to_fit();
+        if !force_effect_redraw {
+            self.damage.append(&mut output_only);
+            // Lost opacity exposes pixels on screen. Actual content changes and removed
+            // inputs have already been accounted for at their own stack positions.
+            output_only.extend_from_slice(&self.last_state.opaque_regions);
+            output_only =
+                Rectangle::subtract_rects_many_in_place(output_only, self.opaque_regions.iter().copied());
+            self.damage.append(&mut output_only);
+        }
+        self.element_damage = output_only;
+
+        // A preceding damage_output already advanced the scene for this frame. Merge its
+        // delta after capture decisions, but before applying the actual buffer age.
+        let pending = std::mem::take(&mut self.last_state.pending_damage);
+        if pending && with_states.is_some() {
+            let first_pass = self.last_state.old_damage.pop_front().unwrap();
+            if !force_effect_redraw {
+                self.damage.extend(first_pass);
+            }
+        }
+        let new_damage = self.damage.clone();
 
         // We now add old damage states, if we have an age value
         if age > 0 && self.last_state.old_damage.len() >= age {
@@ -823,47 +841,23 @@ impl OutputDamageTracker {
         let mut new_elements_state = std::mem::take(&mut self.last_state.elements);
         new_elements_state.clear();
         new_elements_state.reserve(render_elements.len());
-        let new_elements_state =
-            render_elements
-                .iter()
-                .enumerate()
-                .fold(new_elements_state, |mut map, (z_index, elem)| {
-                    let id = elem.id();
-                    let elem_src = elem.src();
-                    let elem_alpha = elem.alpha();
-                    let elem_geometry = elem.geometry(output_scale);
-                    let elem_transform = elem.transform();
-                    let element_is_framebuffer_effect = elem.is_framebuffer_effect();
-
-                    if let Some(state) = map.get_mut(id) {
-                        state.last_instances.push(ElementInstanceState {
-                            last_src: elem_src,
-                            last_geometry: elem_geometry,
-                            last_transform: elem_transform,
-                            last_alpha: elem_alpha,
-                            last_z_index: z_index,
-                            last_is_framebuffer_effect: element_is_framebuffer_effect,
-                        });
-                    } else {
-                        let current_commit = elem.current_commit();
-                        map.insert(
-                            id.clone(),
-                            ElementState {
-                                last_commit: current_commit,
-                                last_instances: smallvec![ElementInstanceState {
-                                    last_src: elem_src,
-                                    last_geometry: elem_geometry,
-                                    last_transform: elem_transform,
-                                    last_alpha: elem_alpha,
-                                    last_z_index: z_index,
-                                    last_is_framebuffer_effect: element_is_framebuffer_effect,
-                                }],
-                            },
-                        );
-                    }
-
-                    map
+        for (z_index, element) in render_elements.iter().enumerate() {
+            let state = new_elements_state
+                .entry(element.id().clone())
+                .or_insert_with(|| ElementState {
+                    last_commit: element.current_commit(),
+                    matched: 0,
+                    last_instances: smallvec![],
                 });
+            state.last_instances.push(ElementInstanceState {
+                last_src: element.src(),
+                last_geometry: element.geometry(output_scale),
+                last_transform: element.transform(),
+                last_alpha: element.alpha(),
+                last_z_index: z_index,
+                last_is_framebuffer_effect: element.is_framebuffer_effect(),
+            });
+        }
 
         self.last_state
             .effects_cache
@@ -876,7 +870,6 @@ impl OutputDamageTracker {
         self.last_state
             .opaque_regions
             .extend(self.opaque_regions.iter().copied());
-        self.last_state.opaque_regions.shrink_to_fit();
         self.last_state.clear_color = clear_color;
 
         element_render_states
@@ -903,9 +896,8 @@ impl OutputDamageTracker {
         // render transform for the output itself.
         let output_transform = output_transform.invert();
 
-        // Only remove occluders in front of a pending capture. Rebuild the draw-time
-        // ranges from the unmodified scene so neither other effects nor future damage
-        // calculations lose opaque coverage outside the sampled pixels.
+        // Include the effect itself: its opaque output doesn't exist yet at capture time.
+        // Rebuild draw-time ranges without changing the scene used for future damage.
         if let Some(last) = self.effects.iter().rfind(|effect| effect.needs_capture)
             && self.opaque_regions_index[last.z_index].end != 0
         {
@@ -993,7 +985,8 @@ impl OutputDamageTracker {
 
                 let element_src = element.src();
                 if states
-                    .element_render_state(element_id.clone())
+                    .states
+                    .get(element_id)
                     .is_some_and(|state| state.needs_capture)
                 {
                     let cache = self
