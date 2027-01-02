@@ -1,4 +1,8 @@
-use std::{cell::RefCell, fmt, sync::Weak};
+use std::{
+    cell::RefCell,
+    fmt,
+    sync::{Arc, Weak},
+};
 
 use tracing::{instrument, trace, warn};
 use wayland_server::{
@@ -60,10 +64,7 @@ where
         trace!("Sending keymap to client");
 
         // prepare a tempfile with the keymap, to send it to the client
-        let keymap_file = self.arc.keymap.lock().unwrap();
-        let ret = keymap_file.send(&kbd);
-
-        if let Err(e) = ret {
+        if let Err(e) = self.arc.keymap.lock().unwrap().send(&kbd) {
             warn!(
                 err = ?e,
                 "Failed write keymap to client in a tempfile"
@@ -75,20 +76,22 @@ where
         if kbd.version() >= 4 {
             kbd.repeat_info(guard.advertised_repeat_rate(kbd.version()), guard.repeat_delay);
         }
-        if let Some((focused, serial)) = guard.focus.as_ref() {
-            if focused.same_client_as(&kbd.id()) {
-                let serialized = guard.mods_state.serialized;
-                let keys = serialize_pressed_keys(guard.pressed_keys.iter().copied());
-                kbd.enter((*serial).into(), &focused.wl_surface().unwrap(), keys);
-                // Modifiers must be send after enter event.
-                kbd.modifiers(
-                    (*serial).into(),
-                    serialized.depressed,
-                    serialized.latched,
-                    serialized.locked,
-                    serialized.layout_effective,
-                );
-            }
+        // Joining an existing focus is not a focus change. Replay what its other
+        // keyboards saw, including virtual keys and modifiers returned by a grab.
+        if let Some((focused, _)) = guard.focus.as_ref()
+            && let Some(surface) = focused.wl_surface()
+            && surface.id().same_client_as(&kbd.id())
+            && let Some((serial, mods)) = *self.arc.last_enter.lock().unwrap()
+        {
+            let keys = serialize_pressed_keys(guard.delivered_pressed_keys.iter().copied());
+            kbd.enter(serial.into(), &surface, keys);
+            kbd.modifiers(
+                serial.into(),
+                mods.depressed,
+                mods.latched,
+                mods.locked,
+                mods.layout_effective,
+            );
         }
         self.arc.known_kbds.lock().unwrap().push(kbd.downgrade());
     }
@@ -208,26 +211,23 @@ pub(crate) fn enter_internal<D: SeatHandler + 'static>(
     keys: impl Iterator<Item = Keycode>,
     serial: Serial,
 ) {
-    *seat.get_keyboard().unwrap().arc.last_enter.lock().unwrap() = Some(serial);
+    let keyboard = seat.get_keyboard().unwrap();
+    *keyboard.arc.last_enter.lock().unwrap() = Some((serial, Default::default()));
+    let owner = Arc::downgrade(&keyboard.arc);
     let serialized_keys = serialize_pressed_keys(keys);
     for_each_focused_kbds(seat, surface, |kbd| {
         kbd.enter(serial.into(), surface, serialized_keys.clone())
     });
 
-    let seat_clone = seat.clone();
+    let weak_seat = seat.downgrade();
     let hook_id = add_destruction_hook::<D, _>(surface, move |_, surface| {
-        if let Some(client) = surface.client() {
-            let keyboard = seat_clone.get_keyboard().unwrap();
-            let inner = keyboard.arc.known_kbds.lock().unwrap();
-            for kbd in &*inner {
-                let Ok(kbd) = kbd.upgrade() else {
-                    continue;
-                };
-
-                if kbd.client().is_some_and(|c| c == client) {
-                    kbd.leave(serial.into(), surface);
-                }
-            }
+        let Some(seat) = weak_seat.upgrade() else { return };
+        // A replacement keyboard may already have entered a different surface.
+        if let Some(keyboard) = seat.get_keyboard()
+            && owner.as_ptr() == Arc::as_ptr(&keyboard.arc)
+        {
+            *keyboard.arc.last_enter.lock().unwrap() = None;
+            for_each_focused_kbds(&seat, surface, |kbd| kbd.leave(serial.into(), surface));
         }
     });
     if let Some(old_hook_id) = with_states(surface, |states| {
@@ -329,8 +329,13 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
     }
 
     fn modifiers(&self, seat: &Seat<D>, _data: &mut D, modifiers: ModifiersState, serial: Serial) {
+        let modifiers = modifiers.serialized;
+        if let Some(keyboard) = seat.get_keyboard()
+            && let Some((_, last)) = keyboard.arc.last_enter.lock().unwrap().as_mut()
+        {
+            *last = modifiers;
+        }
         for_each_focused_kbds(seat, self, |kbd| {
-            let modifiers = modifiers.serialized;
             kbd.modifiers(
                 serial.into(),
                 modifiers.depressed,

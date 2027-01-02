@@ -3,23 +3,37 @@ use std::{os::unix::net::UnixStream, sync::Arc};
 
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop,
-    protocol::{wl_compositor::WlCompositor, wl_registry, wl_surface},
+    protocol::{wl_compositor::WlCompositor, wl_keyboard, wl_registry, wl_seat::WlSeat, wl_surface},
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self as ti, ZwpTextInputV3},
+};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_keyboard_grab_v2::{self as grab, ZwpInputMethodKeyboardGrabV2},
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+    zwp_input_method_v2::{self as im, ZwpInputMethodV2},
+    zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
 };
 use wayland_server::{Client, Display, backend::ClientData, protocol::wl_surface::WlSurface};
 
 use super::{
     buffer::BufferHandler,
     compositor::with_states,
+    input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
     shell::wlr_layer::{
         Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellHandler, WlrLayerShellState,
     },
     single_pixel_buffer::SinglePixelBufferState,
 };
 use crate::{
-    input::{SeatHandler, SeatState},
+    backend::input::{InputTime, KeyState},
+    input::{Seat, SeatHandler, SeatState, keyboard::FilterResult},
+    utils::{Logical, Rectangle},
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         pointer_constraints::PointerConstraintsHandler,
+        text_input::{TextInputActivation, TextInputManagerState},
     },
 };
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
@@ -31,6 +45,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 #[derive(Default)]
 struct Peer {
     globals: Vec<(String, u32)>,
+    text: Vec<ti::Event>,
+    method: Vec<im::Event>,
+    grab: Vec<grab::Event>,
+    keyboard: Vec<wl_keyboard::Event>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Peer {
@@ -48,8 +66,32 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Peer {
     }
 }
 
+macro_rules! record {
+    ($proxy:ty, $field:ident) => {
+        impl Dispatch<$proxy, ()> for Peer {
+            fn event(
+                state: &mut Self,
+                _: &$proxy,
+                event: <$proxy as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                state.$field.push(event);
+            }
+        }
+    };
+}
+record!(ZwpTextInputV3, text);
+record!(ZwpInputMethodV2, method);
+record!(ZwpInputMethodKeyboardGrabV2, grab);
+record!(wl_keyboard::WlKeyboard, keyboard);
 delegate_noop!(Peer: ignore WlCompositor);
 delegate_noop!(Peer: ignore wl_surface::WlSurface);
+delegate_noop!(Peer: ignore WlSeat);
+delegate_noop!(Peer: ignore ZwpTextInputManagerV3);
+delegate_noop!(Peer: ignore ZwpInputMethodManagerV2);
+delegate_noop!(Peer: ignore ZwpInputPopupSurfaceV2);
 delegate_noop!(Peer: ignore ZwlrLayerShellV1);
 delegate_noop!(Peer: ignore ZwlrLayerSurfaceV1);
 delegate_noop!(Peer: ignore WpSinglePixelBufferManagerV1);
@@ -59,6 +101,10 @@ struct Server {
     compositor: CompositorState,
     layers: WlrLayerShellState,
     seats: SeatState<Self>,
+    latest_surface: Option<WlSurface>,
+    popups: Vec<PopupSurface>,
+    moves: usize,
+    deactivations: usize,
 }
 
 struct Data(CompositorClientState);
@@ -70,6 +116,9 @@ impl CompositorHandler for Server {
     }
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
         &client.get_data::<Data>().unwrap().0
+    }
+    fn new_surface(&mut self, surface: &WlSurface) {
+        self.latest_surface = Some(surface.clone());
     }
     fn commit(&mut self, _: &WlSurface) {}
 }
@@ -98,10 +147,31 @@ impl SeatHandler for Server {
         &mut self.seats
     }
 }
+impl TextInputActivation for Server {
+    fn deactivated(&mut self) {
+        self.deactivations += 1;
+    }
+}
+impl InputMethodHandler for Server {
+    fn new_popup(&mut self, popup: PopupSurface) {
+        self.popups.push(popup);
+    }
+    fn dismiss_popup(&mut self, popup: PopupSurface) {
+        let index = self.popups.iter().position(|p| p == &popup).unwrap();
+        self.popups.remove(index);
+    }
+    fn popup_repositioned(&mut self, _: PopupSurface) {
+        self.moves += 1;
+    }
+    fn parent_geometry(&self, _: &WlSurface) -> Rectangle<i32, Logical> {
+        Rectangle::default()
+    }
+}
 
 struct Session {
     display: Display<Server>,
     server: Server,
+    seat: Seat<Server>,
     connection: Connection,
     queue: EventQueue<Peer>,
     peer: Peer,
@@ -112,12 +182,21 @@ impl Session {
     fn new() -> Self {
         let display = Display::new().unwrap();
         let mut dh = display.handle();
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_wl_seat(&dh, "test");
+        seat.add_keyboard(Default::default(), 200, 25).unwrap();
         let server = Server {
             compositor: CompositorState::new::<Server>(&dh),
             layers: WlrLayerShellState::new::<Server>(&dh),
-            seats: SeatState::new(),
+            seats,
+            latest_surface: None,
+            popups: Vec::new(),
+            moves: 0,
+            deactivations: 0,
         };
         SinglePixelBufferState::new::<Server>(&dh);
+        TextInputManagerState::new::<Server>(&dh);
+        InputMethodManagerState::new::<Server, _>(&dh, |_| true);
         let (socket, peer) = UnixStream::pair().unwrap();
         dh.insert_client(socket, Arc::new(Data(Default::default())))
             .unwrap();
@@ -127,12 +206,23 @@ impl Session {
         let mut session = Self {
             display,
             server,
+            seat,
             connection,
             queue,
             peer: Peer::default(),
             registry,
         };
         session.dispatch();
+        let _: wl_surface::WlSurface = session
+            .bind::<WlCompositor>()
+            .create_surface(&session.queue.handle(), ());
+        session.dispatch();
+        let focus = session.server.latest_surface.take().unwrap();
+        session
+            .seat
+            .get_keyboard()
+            .unwrap()
+            .set_focus(&mut session.server, Some(focus), 1.into());
         session
     }
 
@@ -153,6 +243,25 @@ impl Session {
             1
         };
         self.registry.bind(name, version, &self.queue.handle(), ())
+    }
+
+    fn method(&self) -> ZwpInputMethodV2 {
+        self.bind::<ZwpInputMethodManagerV2>().get_input_method(
+            &self.bind::<WlSeat>(),
+            &self.queue.handle(),
+            (),
+        )
+    }
+
+    fn key(&mut self, code: u32, state: KeyState) {
+        self.seat.get_keyboard().unwrap().input::<(), _>(
+            &mut self.server,
+            code.into(),
+            state,
+            crate::utils::SERIAL_COUNTER.next_serial(),
+            InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
     }
 
     fn dispatch(&mut self) {
@@ -220,4 +329,136 @@ fn layer_remap_restores_creation_layer_only_after_unmap() {
         surface.commit();
         s.dispatch();
     }
+}
+
+#[test]
+fn destroying_an_old_focus_does_not_clear_a_replacement_keyboards_enter() {
+    let mut s = Session::new();
+    let compositor = s.bind::<WlCompositor>();
+    let old = compositor.create_surface(&s.queue.handle(), ());
+    s.dispatch();
+    let keyboard = s.seat.get_keyboard().unwrap();
+    let original = keyboard.current_focus();
+    let old_focus = s.server.latest_surface.take();
+    keyboard.set_focus(&mut s.server, old_focus, 2.into());
+    let replacement = s.seat.add_keyboard(Default::default(), 200, 25).unwrap();
+    replacement.set_focus(&mut s.server, original, 2.into());
+    old.destroy();
+    s.dispatch();
+    assert_eq!(replacement.last_enter(), Some(2.into()));
+}
+
+#[test]
+fn late_keyboard_replays_only_the_current_targets_delivered_keys() {
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    s.key(38, KeyState::Pressed);
+    let im = s.method();
+    let _grab = im.grab_keyboard(&qh, ());
+    s.dispatch();
+    s.key(50, KeyState::Pressed);
+    s.key(38, KeyState::Released);
+    let _late = s.bind::<WlSeat>().get_keyboard(&qh, ());
+    s.dispatch();
+    assert!(s.peer.keyboard.iter().any(|event| matches!(event, wl_keyboard::Event::Enter {keys, ..} if keys.as_slice() == 30u32.to_ne_bytes())));
+    assert!(matches!(
+        s.peer.keyboard.last(),
+        Some(wl_keyboard::Event::Modifiers {
+            mods_depressed: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn grab_end_does_not_deliver_unpaired_or_duplicate_releases() {
+    use crate::input::keyboard::KeyboardSource;
+    use wl_keyboard::Event;
+
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    let keyboard = s.seat.get_keyboard().unwrap();
+    let _client = s.bind::<WlSeat>().get_keyboard(&qh, ());
+    s.dispatch();
+    s.key(38, KeyState::Pressed);
+    let im = s.method();
+    let _grab = im.grab_keyboard(&qh, ());
+    s.dispatch();
+    s.peer.keyboard.clear();
+
+    // The grab consumes Shift. The other key's release is still awaiting a decision.
+    s.key(50, KeyState::Pressed);
+    let (_, changed) = keyboard
+        .input_intercept(
+            KeyboardSource::MAIN,
+            &mut s.server,
+            38u32.into(),
+            KeyState::Released,
+            |_, _, _| (),
+        )
+        .unwrap();
+    keyboard.unset_grab(&mut s.server);
+    s.dispatch();
+    assert!(matches!(
+        &s.peer.keyboard[..],
+        [
+            Event::Key {
+                key: 30,
+                state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Released),
+                ..
+            },
+            Event::Modifiers { .. }
+        ]
+    ));
+    s.peer.keyboard.clear();
+    keyboard.input_forward(
+        &mut s.server,
+        38u32.into(),
+        KeyState::Released,
+        3.into(),
+        InputTime::now(),
+        changed,
+    );
+    s.key(50, KeyState::Released);
+    s.dispatch();
+
+    assert!(matches!(
+        &s.peer.keyboard[..],
+        [Event::Modifiers {
+            mods_depressed: 0,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn grab_end_balances_only_keys_previously_delivered_to_the_focus() {
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    let keyboard = s.seat.get_keyboard().unwrap();
+    let _client = s.bind::<WlSeat>().get_keyboard(&qh, ());
+    s.dispatch();
+    let focus = keyboard.current_focus();
+    keyboard.set_focus(&mut s.server, None, 2.into());
+    s.key(38, KeyState::Pressed);
+    keyboard.set_focus(&mut s.server, focus.clone(), 4.into());
+    let im = s.method();
+    let _grab = im.grab_keyboard(&qh, ());
+    s.dispatch();
+    assert!(s.peer.keyboard.iter().any(|event| {
+        matches!(event, wl_keyboard::Event::Enter { keys, .. } if keys.as_slice() == 30u32.to_ne_bytes())
+    }));
+    s.peer.keyboard.clear();
+    s.key(38, KeyState::Released);
+    s.key(39, KeyState::Pressed);
+    keyboard.unset_grab(&mut s.server);
+    keyboard.set_focus(&mut s.server, None, 7.into());
+    keyboard.set_focus(&mut s.server, focus, 8.into());
+    s.dispatch();
+    use wl_keyboard::Event::*;
+    assert!(matches!(
+        &s.peer.keyboard[..],
+        [Key { key: 30, state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Released), .. },
+         Modifiers { .. }, Leave { .. }, Enter { keys, .. }, Modifiers { .. }] if keys.is_empty()
+    ));
 }

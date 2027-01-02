@@ -246,14 +246,15 @@ impl KeyboardSource {
 pub(crate) struct KbdInternal<D: SeatHandler> {
     pub(crate) focus: Option<(<D as SeatHandler>::KeyboardFocus, Serial)>,
     pending_focus: Option<<D as SeatHandler>::KeyboardFocus>,
-    pub(crate) pressed_keys: HashSet<Keycode>,
-    pub(crate) key_sources: HashMap<Keycode, HashSet<KeyboardSource>>,
-    pub(crate) forwarded_pressed_keys: HashSet<Keycode>,
+    pressed_keys: HashSet<Keycode>,
+    key_sources: HashMap<Keycode, HashSet<KeyboardSource>>,
+    /// Logical holds to announce on the next focus transition, not on a late bind.
+    forwarded_pressed_keys: HashSet<Keycode>,
     /// Keys that the focused client considers pressed
     ///
     /// Unlike `forwarded_pressed_keys`, this excludes presses swallowed by a grab.
     /// Updated on focus change as well, as the new focus receives the held keys in `enter`.
-    delivered_pressed_keys: HashSet<Keycode>,
+    pub(crate) delivered_pressed_keys: HashSet<Keycode>,
     pub(crate) mods_state: ModifiersState,
     xkb: Arc<Mutex<Xkb>>,
     pub(crate) repeat_rate: i32,
@@ -382,40 +383,19 @@ impl<D: SeatHandler + 'static> KbdInternal<D> {
         (modifiers_changed, leds_changed, true)
     }
 
-    /// Release every keycode currently held by `source`, as if the source sent a release for
-    /// each. A keycode only actually transitions up (and gets forwarded) if no other source is
-    /// still holding it. Returns the keycodes that transitioned up, so the caller can forward
-    /// the releases to the focused client.
+    /// Retire every physical hold, but only forward the last release of a delivered key.
     fn release_source_keys(&mut self, source: KeyboardSource) -> Vec<Keycode> {
-        let held: Vec<Keycode> = self
+        let mut held: Vec<Keycode> = self
             .key_sources
             .iter()
             .filter(|(_, holders)| holders.contains(&source))
             .map(|(keycode, _)| *keycode)
             .collect();
-        let mut transitioned = Vec::new();
-        for keycode in held {
-            let (_, _, is_transition) = self.key_input(source, keycode, KeyState::Released);
-            if is_transition {
-                transitioned.push(keycode);
-            }
-        }
-        transitioned
-    }
-
-    /// The forwarded held keys and modifier state to announce to a newly-focused target on a
-    /// focus change, from the seat's shared state.
-    fn focus_enter_state(&self) -> (Vec<KeysymHandle<'_>>, ModifiersState) {
-        (
-            self.forwarded_pressed_keys
-                .iter()
-                .map(|keycode| KeysymHandle {
-                    xkb: &self.xkb,
-                    keycode: *keycode,
-                })
-                .collect(),
-            self.mods_state,
-        )
+        held.retain(|&keycode| {
+            let (_, _, released) = self.key_input(source, keycode, KeyState::Released);
+            released && self.forwarded_pressed_keys.contains(&keycode)
+        });
+        held
     }
 }
 
@@ -440,7 +420,7 @@ pub(crate) struct KbdRc<D: SeatHandler> {
     #[cfg(feature = "wayland_frontend")]
     pub(crate) known_kbds: Mutex<Vec<Weak<wayland_server::protocol::wl_keyboard::WlKeyboard>>>,
     #[cfg(feature = "wayland_frontend")]
-    pub(crate) last_enter: Mutex<Option<Serial>>,
+    pub(crate) last_enter: Mutex<Option<(Serial, SerializedMods)>>,
     pub(crate) span: tracing::Span,
     #[cfg(feature = "wayland_frontend")]
     pub(crate) active_keymap: RwLock<KeymapFileId>,
@@ -742,6 +722,12 @@ pub trait KeyboardGrab<D: SeatHandler>: Send + Downcast {
         time: InputTime,
     );
 
+    /// Update optional compositor-side repeat information for this grab.
+    fn update_repeat_info(&mut self, _rate: i32, _delay: i32) {}
+
+    /// Resynchronize state mirrored by this grab, such as keymap and modifiers.
+    fn sync(&mut self, _data: &mut D, _handle: &mut KeyboardInnerHandle<'_, D>) {}
+
     /// A focus change was requested.
     fn set_focus(
         &mut self,
@@ -945,9 +931,13 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         #[cfg(feature = "wayland_frontend")]
         self.change_keymap(data, &focus, keymap_file, mods);
 
-        if leds_changed {
-            let led_state = internal.led_state;
-            std::mem::drop(internal);
+        let led_state = leds_changed.then_some(internal.led_state);
+        drop(internal);
+
+        // A grab may mirror the keymap and modifier state independently of the focused target.
+        self.run_grab_with_inner_handle(data, |data, handle, grab| grab.sync(data, handle));
+
+        if let Some(led_state) = led_state {
             let seat = self.get_seat(data);
             data.led_state_changed(&seat, led_state);
         }
@@ -1025,7 +1015,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     where
         F: FnMut(XkbContext<'_>) -> T,
     {
-        let (result, new_led_state) = {
+        let (result, new_led_state, mods_changed) = {
             let internal = &mut *self.arc.internal.lock().unwrap();
             let mut mods_changed = false;
             let mut leds_changed = false;
@@ -1047,8 +1037,12 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                 };
             }
 
-            (result, leds_changed.then_some(internal.led_state))
+            (result, leds_changed.then_some(internal.led_state), mods_changed)
         };
+
+        if mods_changed {
+            self.run_grab_with_inner_handle(data, |data, handle, grab| grab.sync(data, handle));
+        }
 
         if let Some(led_state) = new_led_state {
             let seat = self.get_seat(data);
@@ -1068,20 +1062,53 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     ///
     /// Overwrites any current grab.
     pub fn set_grab<G: KeyboardGrab<D> + 'static>(&self, data: &mut D, grab: G, serial: Serial) {
-        let mut grab_lock = self.arc.grab.lock().unwrap();
-        if let Some(mut grab) = grab_lock.take() {
-            grab.handler.unset(data);
-        }
-        *grab_lock = Some(Grab {
-            serial,
-            handler: Box::new(grab),
-        });
+        self.replace_grab(
+            data,
+            Some(Grab {
+                serial,
+                handler: Box::new(grab),
+            }),
+        );
     }
 
     /// Remove any current grab on this keyboard, resetting it to the default behavior
     pub fn unset_grab(&self, data: &mut D) {
-        if let Some(mut grab) = self.arc.grab.lock().unwrap().take() {
-            grab.handler.unset(data);
+        self.replace_grab(data, None);
+    }
+
+    fn replace_grab(&self, data: &mut D, next: Option<Grab<dyn KeyboardGrab<D>>>) {
+        let old = std::mem::replace(&mut *self.arc.grab.lock().unwrap(), next);
+        let Some(mut old) = old else { return };
+        self.balance_deferred_releases(data);
+        old.handler.unset(data);
+    }
+
+    fn balance_deferred_releases(&self, data: &mut D) {
+        // A grab can defer a release for a key delivered before it was installed.
+        // Once it ends we cannot expect a reply. Balance those keys, not presses
+        // consumed by the grab or keys another source still holds.
+        let pending: smallvec::SmallVec<[_; 4]> = {
+            let inner = self.arc.internal.lock().unwrap();
+            inner
+                .delivered_pressed_keys
+                .difference(&inner.forwarded_pressed_keys)
+                .copied()
+                .collect()
+        };
+        if !pending.is_empty()
+            && let Some(seat) = self.find_seat(data)
+        {
+            let mut handle = KeyboardInnerHandle {
+                inner: &self.arc.internal,
+                seat: &seat,
+                grab_op: GrabOp::Keep,
+            };
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = InputTime::now();
+            let mods = handle.modifier_state();
+            for code in pending {
+                handle.input(data, code, KeyState::Released, Some(mods), serial, time);
+            }
         }
     }
 
@@ -1112,6 +1139,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         F: FnOnce(&mut D, &mut KeyboardInnerHandle<'_, D>, &mut dyn KeyboardGrab<D>),
     {
         let mut grab = self.arc.grab.lock().unwrap();
+        let had_grab = grab.is_some();
 
         // If this grab is associated with a surface that is no longer alive, discard it
         if let Some(Grab { serial: _, handler }) = &mut *grab
@@ -1137,7 +1165,14 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
         f(data, &mut inner_handle, handler);
 
+        // Let the current dispatch deliver its own release first, including when
+        // an expired grab falls through to DefaultGrab.
+        let ended = had_grab && (grab.is_none() || !matches!(inner_handle.grab_op, GrabOp::Keep));
         inner_handle.grab_op.apply(&mut grab);
+        drop(grab);
+        if ended {
+            self.balance_deferred_releases(data);
+        }
     }
 
     /// Handle a keystroke
@@ -1195,23 +1230,35 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     }
 
     /// Release every key currently held by `source` (e.g. when a virtual keyboard is destroyed
-    /// or a libei connection drops), forwarding the resulting releases to the focused client.
+    /// or a libei connection drops). Only forward releases for forwarded presses when the
+    /// last source holding the key disappears.
     ///
     /// This is a teardown-only path: the releases are forwarded directly and do not run
     /// the compositor's input filter, so a departing source can't trigger a key binding
     pub fn release_source(&self, data: &mut D, source: KeyboardSource) {
-        let (transitioned, mods) = {
-            let mut guard = self.arc.internal.lock().unwrap();
-            let transitioned = guard.release_source_keys(source);
-            (transitioned, guard.mods_state)
+        let (transitioned, mods_changed) = {
+            let mut inner = self.arc.internal.lock().unwrap();
+            let before = inner.mods_state;
+            let keys = inner.release_source_keys(source);
+            (keys, before != inner.mods_state)
         };
-        let _ = mods;
+        // Source teardown bypasses the grab, even for modifiers it consumed.
+        if mods_changed {
+            self.run_grab_with_inner_handle(data, |data, handle, grab| grab.sync(data, handle));
+        }
+        if transitioned.is_empty() {
+            // An enter can have advertised a filtered modifier's mask without its key.
+            if mods_changed {
+                self.advertise_modifier_state(data);
+            }
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let time = InputTime::now();
         for keycode in transitioned {
             // modifiers may have changed as a modifier key was released; let input_forward
             // re-derive and send the current state.
-            self.input_forward(data, keycode, KeyState::Released, serial, time, true);
+            self.input_forward_bypassing_grab(data, keycode, KeyState::Released, serial, time, true);
         }
     }
 
@@ -1240,6 +1287,11 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
 
         let mut guard = self.arc.internal.lock().unwrap();
         let (mods_changed, leds_changed, is_transition) = guard.key_input(source, keycode, state);
+        if is_transition && state == KeyState::Released {
+            // A deferred release must not be inherited by a new focus. The current
+            // target, however, still holds the key until it actually gets a release.
+            guard.forwarded_pressed_keys.remove(&keycode);
+        }
         let led_state = guard.led_state;
         let mods_state = guard.mods_state;
         let xkb = guard.xkb.clone();
@@ -1319,36 +1371,11 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         bypass_grab: bool,
     ) {
         self.run_grab_with_inner_handle(data, |data, handle, grab| {
-            let mut inner = handle.inner.lock().unwrap();
-            let has_focus = inner.focus.is_some();
-
-            match state {
-                KeyState::Pressed => {
-                    inner.forwarded_pressed_keys.insert(keycode);
-                }
-                KeyState::Released => {
-                    inner.forwarded_pressed_keys.remove(&keycode);
-                    inner.delivered_pressed_keys.remove(&keycode);
-                }
-            };
-
-            // forward to client if no keybinding is triggered.
-            // Modifiers are only sent when the shared seat state actually changed; the client
-            // resolves the following key event against them, so they must precede the key (handled
-            // in `KeyboardInnerHandle::input`).
-            let mods = inner.mods_state;
-            let modifiers = mods_changed.then_some(mods);
-            drop(inner);
+            let modifiers = mods_changed.then(|| handle.modifier_state());
             if bypass_grab {
                 DefaultGrab.input(data, handle, keycode, state, modifiers, serial, time);
             } else {
                 grab.input(data, handle, keycode, state, modifiers, serial, time);
-            }
-
-            if has_focus {
-                trace!("Input forwarded to client");
-            } else {
-                trace!("No client currently focused");
             }
         });
     }
@@ -1552,6 +1579,11 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         guard.repeat_delay = delay;
         guard.repeat_rate = rate;
         self.send_repeat_info(&guard);
+        drop(guard);
+
+        if let Some(grab) = self.arc.grab.lock().unwrap().as_mut() {
+            grab.handler.update_repeat_info(rate, delay);
+        }
     }
 
     /// Enable or disable compositor-side key repeat
@@ -1598,17 +1630,19 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
     /// In other words this will return `None` again, once a `keyboard_leave` occurred.
     #[cfg(feature = "wayland_frontend")]
     pub fn last_enter(&self) -> Option<Serial> {
-        *self.arc.last_enter.lock().unwrap()
+        self.arc.last_enter.lock().unwrap().map(|(serial, _)| serial)
     }
 
     fn get_seat(&self, data: &mut D) -> Seat<D> {
-        let seat_state = data.seat_state();
-        seat_state
+        self.find_seat(data).unwrap()
+    }
+
+    fn find_seat(&self, data: &mut D) -> Option<Seat<D>> {
+        data.seat_state()
             .seats
             .iter()
-            .find(|seat| seat.get_keyboard().map(|h| &h == self).unwrap_or(false))
+            .find(|seat| seat.get_keyboard().as_ref() == Some(self))
             .cloned()
-            .unwrap()
     }
 }
 
@@ -1821,9 +1855,23 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
 
-        let (focus, _) = match inner.focus.as_mut() {
-            Some(focus) => focus,
-            None => return,
+        // Holds forwarded without a current target are inherited on the next enter.
+        let send_key = match key_state {
+            KeyState::Pressed => {
+                inner.forwarded_pressed_keys.insert(keycode);
+                if inner.focus.is_some() {
+                    inner.delivered_pressed_keys.insert(keycode);
+                }
+                true
+            }
+            KeyState::Released => {
+                inner.forwarded_pressed_keys.remove(&keycode);
+                // A grab may have consumed the press or already balanced the release.
+                inner.delivered_pressed_keys.remove(&keycode)
+            }
+        };
+        let Some((focus, _)) = inner.focus.as_mut() else {
+            return;
         };
 
         #[cfg(feature = "wayland_frontend")]
@@ -1833,20 +1881,16 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
             keyboard_handle.send_keymap(data, &Some(focus), &keymap_file, mods);
         }
 
-        let key = KeysymHandle {
-            xkb: &inner.xkb,
-            keycode,
-        };
-
-        focus.key(self.seat, data, key, key_state, serial, time);
+        if send_key {
+            let key = KeysymHandle {
+                xkb: &inner.xkb,
+                keycode,
+            };
+            focus.key(self.seat, data, key, key_state, serial, time);
+        }
         if let Some(mods) = modifiers {
             focus.modifiers(self.seat, data, mods, serial);
         }
-
-        match key_state {
-            KeyState::Pressed => inner.delivered_pressed_keys.insert(keycode),
-            KeyState::Released => inner.delivered_pressed_keys.remove(&keycode),
-        };
     }
 
     /// Iterate over the currently pressed keys.
@@ -1893,31 +1937,37 @@ impl<D: SeatHandler + 'static> KeyboardInnerHandle<'_, D> {
     ) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(focus) = focus {
-            let old_focus = inner.focus.replace((focus.clone(), serial));
-            match (focus, old_focus) {
-                (focus, Some((old_focus, _))) if focus == old_focus => {
-                    trace!("Focus unchanged");
-                }
-                (focus, Some((old_focus, _))) => {
-                    trace!("Focus set to new surface");
-                    inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
-                    let (keys, mods) = inner.focus_enter_state();
-
-                    focus.replace(old_focus, self.seat, data, keys, mods, serial);
-                    data.focus_changed(self.seat, Some(&focus));
-                }
-                (focus, None) => {
-                    inner.delivered_pressed_keys = inner.forwarded_pressed_keys.clone();
-                    let (keys, mods) = inner.focus_enter_state();
-
-                    focus.enter(self.seat, data, keys, serial);
-                    focus.modifiers(self.seat, data, mods, serial);
-                    data.focus_changed(self.seat, Some(&focus));
-                }
+            let old = inner.focus.replace((focus.clone(), serial));
+            if old.as_ref().is_some_and(|(previous, _)| previous == &focus) {
+                return;
             }
+
+            // Enter delivers all inherited holds. Keep the keysyms alive without
+            // holding the state lock across target and editor callbacks.
+            let KbdInternal {
+                forwarded_pressed_keys,
+                delivered_pressed_keys,
+                ..
+            } = &mut *inner;
+            delivered_pressed_keys.clone_from(forwarded_pressed_keys);
+            let xkb = inner.xkb.clone();
+            let keys = inner
+                .delivered_pressed_keys
+                .iter()
+                .map(|&keycode| KeysymHandle { xkb: &xkb, keycode })
+                .collect();
+            let mods = inner.mods_state;
+            drop(inner);
+            if let Some((previous, _)) = old {
+                focus.replace(previous, self.seat, data, keys, mods, serial);
+            } else {
+                focus.enter(self.seat, data, keys, serial);
+                focus.modifiers(self.seat, data, mods, serial);
+            }
+            data.focus_changed(self.seat, Some(&focus));
         } else if let Some((old_focus, _)) = inner.focus.take() {
-            trace!("Focus unset");
             inner.delivered_pressed_keys.clear();
+            drop(inner);
             old_focus.leave(self.seat, data, serial);
         }
     }
