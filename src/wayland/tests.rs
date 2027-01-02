@@ -20,7 +20,7 @@ use wayland_server::{Client, Display, backend::ClientData, protocol::wl_surface:
 use super::{
     buffer::BufferHandler,
     compositor::with_states,
-    input_method::{InputMethodHandler, InputMethodManagerState, PopupSurface},
+    input_method::{InputMethodHandler, InputMethodManagerState, InputMethodSeat, PopupSurface},
     shell::wlr_layer::{
         Layer, LayerSurface, LayerSurfaceCachedState, WlrLayerShellHandler, WlrLayerShellState,
     },
@@ -33,7 +33,7 @@ use crate::{
     wayland::{
         compositor::{CompositorClientState, CompositorHandler, CompositorState},
         pointer_constraints::PointerConstraintsHandler,
-        text_input::{TextInputActivation, TextInputManagerState},
+        text_input::{TextInputActivation, TextInputManagerState, TextInputSeat},
     },
 };
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
@@ -105,6 +105,7 @@ struct Server {
     popups: Vec<PopupSurface>,
     moves: usize,
     deactivations: usize,
+    grab_ends: usize,
 }
 
 struct Data(CompositorClientState);
@@ -166,6 +167,9 @@ impl InputMethodHandler for Server {
     fn parent_geometry(&self, _: &WlSurface) -> Rectangle<i32, Logical> {
         Rectangle::default()
     }
+    fn keyboard_grab_ended(&mut self) {
+        self.grab_ends += 1;
+    }
 }
 
 struct Session {
@@ -193,6 +197,7 @@ impl Session {
             popups: Vec::new(),
             moves: 0,
             deactivations: 0,
+            grab_ends: 0,
         };
         SinglePixelBufferState::new::<Server>(&dh);
         TextInputManagerState::new::<Server>(&dh);
@@ -243,6 +248,11 @@ impl Session {
             1
         };
         self.registry.bind(name, version, &self.queue.handle(), ())
+    }
+
+    fn text(&self) -> ZwpTextInputV3 {
+        self.bind::<ZwpTextInputManagerV3>()
+            .get_text_input(&self.bind::<WlSeat>(), &self.queue.handle(), ())
     }
 
     fn method(&self) -> ZwpInputMethodV2 {
@@ -332,6 +342,136 @@ fn layer_remap_restores_creation_layer_only_after_unmap() {
 }
 
 #[test]
+fn editor_transactions_survive_provider_changes_but_not_focus_loss() {
+    let mut s = Session::new();
+    let handle = s.seat.text_input().clone();
+    handle.set_compositor_input_method(&mut s.server, true);
+    let ti = s.text();
+    ti.enable();
+    ti.set_surrounding_text("abc".into(), 2, 2);
+    ti.commit();
+    s.dispatch();
+    assert!(handle.commit_string("x".into()));
+    let method = s.method();
+    s.dispatch();
+    assert!(
+        matches!(&s.peer.text[..], [ti::Event::Enter { .. }, ti::Event::CommitString { text: Some(text) }, ti::Event::Done {serial: 1}] if text == "x")
+    );
+    assert!(
+        matches!(&s.peer.method[..], [im::Event::Activate, im::Event::SurroundingText { text, .. }, im::Event::Done] if text == "abc")
+    );
+    method.destroy();
+    s.dispatch();
+    assert_eq!(s.server.deactivations, 0);
+    assert!(handle.commit_string("y".into()));
+    s.seat
+        .get_keyboard()
+        .unwrap()
+        .set_focus(&mut s.server, None, 2.into());
+    assert!(!handle.commit_string("z".into()));
+    s.dispatch();
+    ti.destroy();
+    s.dispatch();
+    assert_eq!(s.server.deactivations, 1);
+    assert_eq!(
+        s.peer
+            .text
+            .iter()
+            .filter(|e| matches!(e, ti::Event::Leave { .. }))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn disable_discards_edits_and_restores_each_live_popup() {
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    let im = s.method();
+    let ti = s.text();
+    let compositor = s.bind::<WlCompositor>();
+    let first = im.get_input_popup_surface(&compositor.create_surface(&qh, ()), &qh, ());
+    let _second = im.get_input_popup_surface(&compositor.create_surface(&qh, ()), &qh, ());
+    s.dispatch();
+    assert!(s.server.popups.is_empty());
+    ti.enable();
+    ti.set_cursor_rectangle(3, 4, 0, 10);
+    ti.commit();
+    s.dispatch();
+    assert_eq!(s.server.popups.len(), 2);
+    for _ in 0..2 {
+        ti.set_cursor_rectangle(5, 6, 0, 10);
+        ti.commit();
+    }
+    im.commit_string("old".into());
+    s.dispatch();
+    assert_eq!(s.server.moves, 2);
+    assert!(s.server.popups.iter().all(|p| p.location() == (5, 6).into()));
+    ti.disable();
+    ti.commit();
+    first.destroy();
+    s.dispatch();
+    assert!(s.server.popups.is_empty());
+    ti.enable();
+    ti.commit();
+    s.dispatch();
+    assert_eq!(s.server.popups.len(), 1);
+    assert_eq!(s.server.popups[0].location(), (0, 0).into());
+    s.peer.text.clear();
+    im.commit(3);
+    im.commit_string("late".into());
+    im.commit(3);
+    im.commit_string("new".into());
+    im.commit(5);
+    s.dispatch();
+    assert!(
+        matches!(&s.peer.text[..], [ti::Event::CommitString { text: Some(text) }, ti::Event::Done {serial: 5}] if text == "new")
+    );
+    ti.disable();
+    ti.commit();
+    ti.disable();
+    ti.commit();
+    s.dispatch();
+    assert_eq!(s.server.deactivations, 2);
+    assert!(s.server.popups.is_empty());
+}
+
+#[test]
+fn inactive_objects_cannot_end_another_editor_or_grab() {
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    let im = s.method();
+    let _grab = im.grab_keyboard(&qh, ());
+    let ti = s.text();
+    ti.enable();
+    ti.commit();
+    let other = s.text();
+    other.enable();
+    other.commit();
+    other.destroy();
+    let rejected = s.method();
+    let ignored = rejected.grab_keyboard(&qh, ());
+    s.dispatch();
+    assert!(matches!(s.peer.method.last(), Some(im::Event::Unavailable)));
+    ignored.release();
+    rejected.destroy();
+    s.dispatch();
+    assert_eq!(s.server.deactivations, 0);
+    assert!(s.seat.input_method().keyboard_grabbed());
+    ti.destroy();
+    s.dispatch();
+    assert_eq!(s.server.deactivations, 1);
+    assert!(matches!(
+        s.peer.method.as_slice(),
+        [.., im::Event::Deactivate, im::Event::Done]
+    ));
+    im.destroy();
+    s.dispatch();
+    assert_eq!(s.server.grab_ends, 1);
+    assert!(!s.seat.get_keyboard().unwrap().is_grabbed());
+}
+
+#[test]
 fn destroying_an_old_focus_does_not_clear_a_replacement_keyboards_enter() {
     let mut s = Session::new();
     let compositor = s.bind::<WlCompositor>();
@@ -346,6 +486,32 @@ fn destroying_an_old_focus_does_not_clear_a_replacement_keyboards_enter() {
     old.destroy();
     s.dispatch();
     assert_eq!(replacement.last_enter(), Some(2.into()));
+}
+
+#[test]
+fn removing_a_source_resets_modifiers_consumed_by_the_grab() {
+    use crate::input::keyboard::KeyboardSource;
+    let mut s = Session::new();
+    let im = s.method();
+    let _grab = im.grab_keyboard(&s.queue.handle(), ());
+    s.dispatch();
+    s.key(50, KeyState::Pressed);
+    s.dispatch();
+    assert!(
+        matches!(s.peer.grab.last(), Some(grab::Event::Modifiers { mods_depressed, .. }) if *mods_depressed != 0)
+    );
+    s.seat
+        .get_keyboard()
+        .unwrap()
+        .release_source(&mut s.server, KeyboardSource::MAIN);
+    s.dispatch();
+    assert!(matches!(
+        s.peer.grab.last(),
+        Some(grab::Event::Modifiers {
+            mods_depressed: 0,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -461,4 +627,31 @@ fn grab_end_balances_only_keys_previously_delivered_to_the_focus() {
         [Key { key: 30, state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Released), .. },
          Modifiers { .. }, Leave { .. }, Enter { keys, .. }, Modifiers { .. }] if keys.is_empty()
     ));
+}
+
+#[test]
+fn grab_replacement_and_release_follow_keyboard_ownership() {
+    let mut s = Session::new();
+    let qh = s.queue.handle();
+    let _client_keyboard = s.bind::<WlSeat>().get_keyboard(&qh, ());
+    let im = s.method();
+    let old = im.grab_keyboard(&qh, ());
+    let current = im.grab_keyboard(&qh, ());
+    old.release();
+    s.dispatch();
+    assert_eq!(s.server.grab_ends, 1);
+    assert!(s.seat.input_method().keyboard_grabbed());
+    let keyboard = s.seat.get_keyboard().unwrap();
+    keyboard.change_repeat_info(30, 250);
+    s.dispatch();
+    assert!(matches!(
+        s.peer.grab.last(),
+        Some(grab::Event::RepeatInfo { rate: 30, delay: 250 })
+    ));
+    keyboard.unset_grab(&mut s.server);
+    assert!(!s.seat.input_method().keyboard_grabbed());
+    assert_eq!(s.server.grab_ends, 2);
+    current.release();
+    s.dispatch();
+    assert_eq!(s.server.grab_ends, 2);
 }

@@ -25,7 +25,6 @@ use crate::{
     wayland::{
         Dispatch2,
         compositor::{add_destruction_hook, remove_destruction_hook, with_states},
-        input_method::InputMethodSeat,
         text_input::TextInputSeat,
     },
 };
@@ -220,7 +219,7 @@ pub(crate) fn enter_internal<D: SeatHandler + 'static>(
     });
 
     let weak_seat = seat.downgrade();
-    let hook_id = add_destruction_hook::<D, _>(surface, move |_, surface| {
+    let hook_id = add_destruction_hook::<D, _>(surface, move |state, surface| {
         let Some(seat) = weak_seat.upgrade() else { return };
         // A replacement keyboard may already have entered a different surface.
         if let Some(keyboard) = seat.get_keyboard()
@@ -228,6 +227,10 @@ pub(crate) fn enter_internal<D: SeatHandler + 'static>(
         {
             *keyboard.arc.last_enter.lock().unwrap() = None;
             for_each_focused_kbds(&seat, surface, |kbd| kbd.leave(serial.into(), surface));
+        }
+        let text_input = seat.text_input();
+        if text_input.focus().as_ref() == Some(surface) {
+            text_input.set_focus(state, None);
         }
     });
     if let Some(old_hook_id) = with_states(surface, |states| {
@@ -239,22 +242,8 @@ pub(crate) fn enter_internal<D: SeatHandler + 'static>(
         remove_destruction_hook(surface, &old_hook_id);
     }
 
-    let text_input = seat.text_input();
-    let input_method = seat.input_method();
-
-    if input_method.has_instance() {
-        input_method.deactivate_input_method(state);
-    }
-
-    // NOTE: Always set focus regardless whether the client actually has the
-    // text-input global bound due to clients doing lazy global binding.
-    text_input.set_focus(Some(surface.clone()));
-
-    // Notify on `enter` once we have an actual IME, or while the compositor is itself acting
-    // as the input method for this seat.
-    if input_method.has_instance() || text_input.compositor_input_method() {
-        text_input.enter();
-    }
+    // Keep focus even for clients which bind text-input lazily.
+    seat.text_input().set_focus(state, Some(surface.clone()));
 }
 
 impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
@@ -274,18 +263,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for WlSurface {
             remove_destruction_hook(self, &hook_id);
         };
 
-        let text_input = seat.text_input();
-        let input_method = seat.input_method();
-
-        if input_method.has_instance() {
-            input_method.deactivate_input_method(state);
-        }
-        // Send `leave` for a real IME or while the compositor is acting as the input method.
-        if input_method.has_instance() || text_input.compositor_input_method() {
-            text_input.leave();
-        }
-
-        text_input.set_focus(None);
+        seat.text_input().set_focus(state, None);
     }
 
     fn key(

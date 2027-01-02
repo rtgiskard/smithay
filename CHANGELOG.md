@@ -144,7 +144,11 @@ state associated with the in-progress lock and revert to the unlocked state.
 `backend::input` and `input` now use `backend::input::InputTime` for timestamps instead of `u32` or `u64`. `InputTime::now()`
 is used for timestamps for synthesized events.
 
-`TextInputActivation` must be implemented. It allows for hooks to be run when a text input is `activated` and `deactivated`.
+`TextInputActivation` must be implemented. Its `deactivated` hook also runs when an enabled editor loses
+focus or the seat stops providing text input. `TextInputHandle` and `TextInputUserData` now take the
+compositor state type. Pass `&mut state` to `set_compositor_input_method` and `set_focus`; the latter
+also handles `leave` and `enter`. For compositor text injection, use `commit_string(text)` instead of
+sending a string and calling `done` separately.
 
 `KeyboardHandle::input_intercept()` now has a `source` argument and early-returns `None` when the key was already pressed/released, matching the behavior of `KeyboardHandle::input()`.
 
@@ -181,6 +185,9 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
 
 - Framebuffer effects retain the layers they sample even behind opaque foregrounds. Foreground-only
   damage can reuse an existing capture; sampled layers stay on the DRM primary framebuffer.
+- `KeyboardGrab` can track repeat and keyboard state changes. `InputMethodHandler::keyboard_grab_ended`
+  runs when the active grab ends, including replacement by another grab.
+- Input methods can keep multiple popup surfaces across editor changes.
 - Layer surfaces return to their creation layer on unmap, even after `set_layer`.
 - `TouchHandle::last_down` gives the serial of the last `wl_touch.down` sent to
   a client, similar to `PointerHandle::last_enter`, so that compositors can

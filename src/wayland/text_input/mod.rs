@@ -62,7 +62,8 @@ use crate::{
 pub use text_input_handle::TextInputHandle;
 pub use text_input_handle::TextInputUserData;
 
-use super::input_method::InputMethodHandle;
+use super::input_method::InputMethodSeat;
+pub(crate) use text_input_handle::TextInputState;
 
 const MANAGER_VERSION: u32 = 1;
 
@@ -79,15 +80,19 @@ pub trait TextInputActivation {
 
 /// Extends [Seat] with text input functionality
 pub trait TextInputSeat {
+    /// Compositor owning this seat.
+    type State: SeatHandler;
     /// Get text input associated with this seat
-    fn text_input(&self) -> &TextInputHandle;
+    fn text_input(&self) -> &TextInputHandle<Self::State>;
 }
 
 impl<D: SeatHandler + 'static> TextInputSeat for Seat<D> {
-    fn text_input(&self) -> &TextInputHandle {
-        let user_data = self.user_data();
-        user_data.insert_if_missing(TextInputHandle::default);
-        user_data.get::<TextInputHandle>().unwrap()
+    type State = D;
+
+    fn text_input(&self) -> &TextInputHandle<D> {
+        let method = self.input_method();
+        self.user_data()
+            .get_or_insert(|| TextInputHandle::new(method.clone()))
     }
 }
 
@@ -103,8 +108,7 @@ impl TextInputManagerState {
     where
         D: GlobalDispatch<ZwpTextInputManagerV3, GlobalData>,
         D: Dispatch<ZwpTextInputManagerV3, GlobalData>,
-        D: Dispatch<ZwpTextInputV3, TextInputUserData>,
-        D: 'static,
+        D: Dispatch<ZwpTextInputV3, TextInputUserData<D>> + SeatHandler,
     {
         let global = display.create_global::<D, ZwpTextInputManagerV3, _>(MANAGER_VERSION, GlobalData);
 
@@ -120,8 +124,7 @@ impl TextInputManagerState {
 impl<D> GlobalDispatch2<ZwpTextInputManagerV3, D> for GlobalData
 where
     D: Dispatch<ZwpTextInputManagerV3, GlobalData>,
-    D: Dispatch<ZwpTextInputV3, TextInputUserData>,
-    D: 'static,
+    D: Dispatch<ZwpTextInputV3, TextInputUserData<D>> + SeatHandler,
 {
     fn bind(
         &self,
@@ -137,9 +140,7 @@ where
 
 impl<D> Dispatch2<ZwpTextInputManagerV3, D> for GlobalData
 where
-    D: Dispatch<ZwpTextInputV3, TextInputUserData>,
-    D: SeatHandler,
-    D: 'static,
+    D: Dispatch<ZwpTextInputV3, TextInputUserData<D>> + SeatHandler,
 {
     fn request(
         &self,
@@ -154,22 +155,14 @@ where
             zwp_text_input_manager_v3::Request::GetTextInput { id, seat } => {
                 let seat = Seat::<D>::from_resource(&seat).unwrap();
 
-                let user_data = seat.user_data();
-                user_data.insert_if_missing(TextInputHandle::default);
-                user_data.insert_if_missing(InputMethodHandle::default);
-                let handle = user_data.get::<TextInputHandle>().unwrap();
-                let input_method_handle = user_data.get::<InputMethodHandle>().unwrap();
+                let handle = seat.text_input();
                 let instance = data_init.init(
                     id,
                     TextInputUserData {
                         handle: handle.clone(),
-                        input_method_handle: input_method_handle.clone(),
                     },
                 );
-                handle.add_instance(&instance);
-                if input_method_handle.has_instance() {
-                    handle.enter();
-                }
+                handle.add_instance(instance);
             }
             zwp_text_input_manager_v3::Request::Destroy => {
                 // Nothing to do

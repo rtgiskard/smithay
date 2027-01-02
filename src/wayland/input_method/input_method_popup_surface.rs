@@ -1,10 +1,11 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use wayland_protocols_misc::zwp_input_method_v2::server::zwp_input_popup_surface_v2::{
     self, ZwpInputPopupSurfaceV2,
 };
 use wayland_server::{Resource, backend::ClientId, protocol::wl_surface::WlSurface};
 
+use super::input_method_handle::{Children, InputMethod};
 use crate::{
     utils::{
         Logical, Point, Rectangle,
@@ -12,13 +13,6 @@ use crate::{
     },
     wayland::Dispatch2,
 };
-
-/// Handle to a popup surface
-#[derive(Debug, Clone, Default)]
-pub struct PopupHandle {
-    pub surface: Option<PopupSurface>,
-    pub rectangle: Rectangle<i32, Logical>,
-}
 
 /// A handle to an input method popup surface
 #[derive(Debug, Clone)]
@@ -35,28 +29,21 @@ pub struct PopupSurface {
 }
 
 impl PopupSurface {
-    pub(crate) fn new(
-        surface_role: ZwpInputPopupSurfaceV2,
-        surface: WlSurface,
-        rectangle: Arc<Mutex<Rectangle<i32, Logical>>>,
-        parent: Option<PopupParent>,
-    ) -> Self {
-        let location = Arc::new(Mutex::new(rectangle.lock().unwrap().loc));
+    pub(crate) fn new(surface_role: ZwpInputPopupSurfaceV2, surface: WlSurface) -> Self {
         Self {
             surface_role,
-            rectangle,
-            location,
+            rectangle: Default::default(),
+            location: Default::default(),
             surface,
-            parent,
+            parent: None,
         }
     }
 
     /// Is the input method popup surface referred by this handle still alive?
     #[inline]
     pub fn alive(&self) -> bool {
-        // TODO other things to check? This may not sufice.
         let role_data: &InputMethodPopupSurfaceUserData = self.surface_role.data().unwrap();
-        self.surface.alive() && role_data.alive_tracker.alive()
+        role_data.alive_tracker.alive() && self.surface.alive()
     }
 
     /// Access to the underlying `wl_surface` of this popup
@@ -96,6 +83,14 @@ impl PopupSurface {
         *self.rectangle.lock().unwrap()
     }
 
+    pub(super) fn update_rectangle(&mut self, rect: Rectangle<i32, Logical>) {
+        if rect != Rectangle::default() || self.text_input_rectangle() != rect {
+            self.set_text_input_rectangle(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h);
+        } else {
+            self.set_location(rect.loc);
+        }
+    }
+
     /// Set relative location of text cursor.
     ///
     /// Setting this value **will update** the [`location`] to the new `x` and `y`.
@@ -128,9 +123,11 @@ pub struct PopupParent {
 #[derive(Debug)]
 pub struct InputMethodPopupSurfaceUserData {
     pub(super) alive_tracker: AliveTracker,
+    pub(super) children: Children,
+    pub(super) handle: Weak<Mutex<InputMethod>>,
 }
 
-impl<D> Dispatch2<ZwpInputPopupSurfaceV2, D> for InputMethodPopupSurfaceUserData {
+impl<D: super::InputMethodHandler> Dispatch2<ZwpInputPopupSurfaceV2, D> for InputMethodPopupSurfaceUserData {
     fn request(
         &self,
         _state: &mut D,
@@ -148,7 +145,15 @@ impl<D> Dispatch2<ZwpInputPopupSurfaceV2, D> for InputMethodPopupSurfaceUserData
         }
     }
 
-    fn destroyed(&self, _state: &mut D, _client: ClientId, _object: &ZwpInputPopupSurfaceV2) {
+    fn destroyed(&self, state: &mut D, _client: ClientId, object: &ZwpInputPopupSurfaceV2) {
         self.alive_tracker.destroy_notify();
+        self.children.lock().unwrap().remove(&object.id());
+        let Some(handle) = self.handle.upgrade() else {
+            return;
+        };
+        let popup = handle.lock().unwrap().remove_popup(object);
+        if let Some(popup) = popup.filter(|p| p.get_parent().is_some()) {
+            state.dismiss_popup(popup);
+        }
     }
 }

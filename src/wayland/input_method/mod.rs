@@ -79,7 +79,7 @@ pub use input_method_handle::{InputMethodHandle, InputMethodUserData};
 pub use input_method_keyboard_grab::{InputMethodKeyboardGrab, InputMethodKeyboardUserData};
 pub use input_method_popup_surface::InputMethodPopupSurfaceUserData;
 
-use super::text_input::TextInputHandle;
+use super::text_input::TextInputSeat;
 
 const MANAGER_VERSION: u32 = 1;
 
@@ -91,8 +91,12 @@ mod input_method_keyboard_grab;
 mod input_method_popup_surface;
 pub use input_method_popup_surface::{PopupParent, PopupSurface};
 
-/// Adds input method popup to compositor state
+/// Handles input method grabs and popup surfaces.
 pub trait InputMethodHandler {
+    /// The current input method grab was released or replaced. Superseded
+    /// children cannot end a newer grab when they are destroyed later.
+    fn keyboard_grab_ended(&mut self) {}
+
     /// Add a popup surface to compositor state.
     fn new_popup(&mut self, surface: PopupSurface);
 
@@ -188,7 +192,7 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client: &Client,
         _: &ZwpInputMethodManagerV2,
         request: zwp_input_method_manager_v2::Request,
@@ -199,28 +203,24 @@ where
             zwp_input_method_manager_v2::Request::GetInputMethod { seat, input_method } => {
                 let seat = Seat::<D>::from_resource(&seat).unwrap();
 
-                let user_data = seat.user_data();
-                user_data.insert_if_missing(TextInputHandle::default);
-                user_data.insert_if_missing(InputMethodHandle::default);
-                let handle = user_data.get::<InputMethodHandle>().unwrap();
-                let text_input_handle = user_data.get::<TextInputHandle>().unwrap();
-                text_input_handle.with_focused_text_input(|ti, surface| {
-                    ti.enter(surface);
-                });
-                let keyboard_handle = seat.get_keyboard().unwrap();
+                let handle = seat.input_method();
+                let text_input_handle = seat.text_input();
                 let instance = data_init.init(
                     input_method,
                     InputMethodUserData {
                         handle: handle.clone(),
+                        children: Default::default(),
                         text_input_handle: text_input_handle.clone(),
-                        keyboard_handle,
+                        seat: seat.downgrade(),
                         popup_geometry_callback: D::parent_geometry,
                         popup_repositioned: D::popup_repositioned,
                         new_popup: D::new_popup,
                         dismiss_popup: D::dismiss_popup,
                     },
                 );
-                handle.add_instance(&instance);
+                if handle.add_instance(&instance) {
+                    text_input_handle.method_changed(state);
+                }
             }
             zwp_input_method_manager_v2::Request::Destroy => {
                 // Nothing to do
